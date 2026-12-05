@@ -68,3 +68,7 @@ static/exports/
 slidedec_lms.sqlite3
 slidedec_lms.sqlite3-shm
 slidedec_lms.sqlite3-wal
+.env
+.env
+static/quizzes/
+static/notes/

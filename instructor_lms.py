@@ -1,5 +1,6 @@
 """Persistent instructor and student LMS features for LectureSeek."""
 import hashlib
+from jinja2 import Environment, FileSystemLoader
 import hmac
 import json
 import logging
@@ -428,16 +429,17 @@ def _has_generated_content(video_id):
     return bool(_generated_content(video_id))
 
 
+_TEMPLATE_ENV = Environment(loader=FileSystemLoader(str(Path(__file__).resolve().parent / "templates")))
+
+
 @router.get("/instructor", response_class=HTMLResponse)
 def instructor_dashboard():
-    path = Path(__file__).resolve().parent / "templates" / "instructor.html"
-    return HTMLResponse(path.read_text(encoding="utf-8"))
+    return HTMLResponse(_TEMPLATE_ENV.get_template("instructor.html").render())
 
 
 @router.get("/student", response_class=HTMLResponse)
 def student_dashboard():
-    path = Path(__file__).resolve().parent / "templates" / "instructor.html"
-    return HTMLResponse(path.read_text(encoding="utf-8"))
+    return HTMLResponse(_TEMPLATE_ENV.get_template("instructor.html").render())
 
 
 @router.get("/api/lms/session")

@@ -1131,7 +1131,7 @@ async function loadGradebook() {
         <td>${escapeHtml(submission.status || 'not started')}${submission.submitted_at ? `<small>${dateText(submission.submitted_at)}</small>` : ''}</td>
         <td>${Object.entries(submission.answers || {}).map(([id, answer]) => {
             const question = submission.questions.find(item => item.id === id);
-            return `<div><small>${escapeHtml(question?.prompt || 'Question')}</small><br>${escapeHtml(answer)} ${question?.kind === 'short_answer' || question?.kind === 'essay' ? '· Manual review' : submission.answer_key?.[id] === answer ? '✓' : '·'}</div>`;
+            return `<div><small>${escapeHtml(question?.prompt || 'Question')}</small><br>${escapeHtml(answer)} ${question?.kind === 'short_answer' || question?.kind === 'essay' ? '· Manual review' : submission.answer_key?.[id] === answer ? '✓' : '·'}${question?.reference ? `<br><small class="muted">Reference: ${escapeHtml(question.reference).replace(/\n/g, ' · ')}</small>` : ''}</div>`;
         }).join('') || '—'}</td>
         <td>${submission.status === 'submitted' ? `<input class="grade-input" type="number" min="0" max="${submission.max_grade}" step="0.1" value="${submission.grade ?? ''}" placeholder="${submission.grading_status === 'pending' ? 'Pending' : 'Grade'}">${submission.grade_history.length ? `<small>History: ${submission.grade_history.map(item => `${item.grade} (${escapeHtml(item.source)})`).join(' → ')}</small>` : ''}` : '—'}</td>
         <td>${submission.status === 'submitted' ? `<input class="feedback-input" value="${escapeHtml(submission.feedback)}" placeholder="Feedback">` : '—'}</td>

@@ -9,7 +9,7 @@ import lms_models  # noqa: F401
 
 config = context.config
 target_metadata = Base.metadata
-MANAGED_TABLES = {"users", "sessions", "lectureseek_jobs"}
+MANAGED_TABLES = {"users", "sessions", "lectureseek_jobs", "videos", "video_contents", "question_notes"}
 
 
 def include_object(obj, name, type_, reflected, compare_to):

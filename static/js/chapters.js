@@ -833,6 +833,43 @@ export function updateChapters(chapters, {editing = false, preserveExpansion = f
     addChapterMarkersToTimeline(chapters);
     activeChapterKey = '';
     updateActiveChapter();
+    updateHighlightBanner(chapters);
+}
+
+function updateHighlightBanner(chapters) {
+    const banner = document.getElementById('highlightSummaryBanner');
+    if (!banner) return;
+    const duration = Number.isFinite(elements.videoPlayer?.duration) ? elements.videoPlayer.duration : null;
+    let skippedSeconds = 0;
+    let totalSeconds = 0;
+    let skippedCount = 0;
+    (chapters || []).forEach((chapter, index) => {
+        const chStart = timestampSeconds(chapter.timestamp);
+        const chEnd = index + 1 < chapters.length ? timestampSeconds(chapters[index + 1].timestamp) : (duration || chStart);
+        const sections = chapter.sections?.length ? chapter.sections : [chapter];
+        sections.forEach((section, pos) => {
+            const sStart = timestampSeconds(section.timestamp);
+            const sEnd = pos + 1 < sections.length ? timestampSeconds(sections[pos + 1].timestamp) : chEnd;
+            const span = Math.max(0, sEnd - sStart);
+            totalSeconds += span;
+            if (chapter.skipped || section.skipped) {
+                skippedSeconds += span;
+                skippedCount += 1;
+            }
+        });
+    });
+    if (!skippedCount) {
+        banner.hidden = true;
+        banner.textContent = '';
+        return;
+    }
+    const keptSeconds = Math.max(0, totalSeconds - skippedSeconds);
+    const fmt = secs => `${Math.floor(secs / 60)}:${String(Math.round(secs % 60)).padStart(2, '0')}`;
+    const pct = totalSeconds > 0 ? Math.round((skippedSeconds / totalSeconds) * 100) : 0;
+    banner.hidden = false;
+    banner.textContent = totalSeconds > 0
+        ? `Smart Highlight active: ${skippedCount} part(s) skipped · playing ${fmt(keptSeconds)} of ${fmt(totalSeconds)} (${pct}% trimmed).`
+        : `Smart Highlight active: ${skippedCount} part(s) skipped during playback.`;
 }
 
 function expandToggle(row, list, noun) {

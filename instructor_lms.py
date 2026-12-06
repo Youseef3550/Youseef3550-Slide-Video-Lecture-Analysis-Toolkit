@@ -1,6 +1,6 @@
 """Persistent instructor and student LMS features for LectureSeek."""
+import asyncio
 import hashlib
-from jinja2 import Environment, FileSystemLoader
 import hmac
 import json
 import logging
@@ -18,10 +18,12 @@ from urllib.parse import urlparse
 import jwt
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from jinja2 import Environment, FileSystemLoader
 from jwt import InvalidTokenError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
+import lms_ai_quiz
 from database import dispose_database, session_scope, upgrade_database
 from lms_models import LoginSession, User
 from project_paths import SUMMARIES_DIR, TRANSCRIPTS_DIR, VIDEO_DIR
@@ -29,6 +31,7 @@ from schemas import LoginRequest, RegisterRequest, SetupInstructorRequest
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("SLIDEDEC_LMS_DB", str(Path(__file__).resolve().parent / "slidedec_lms.sqlite3")))
 SESSION_COOKIE = "slidedec_lms_session"
 SESSION_DAYS = 14
@@ -1481,6 +1484,7 @@ def create_quiz(course_id: str, data: dict, user=Depends(current_user)):
         db.executemany("INSERT INTO questions VALUES(?,?,?,?,?,?,?,?)",
                        [(question_id, quiz_id, prompt, kind, options, answer, points, position)
                         for question_id, prompt, kind, options, answer, points, position in normalized])
+        lms_ai_quiz.save_question_notes(db, quiz_id, [(row[0], original) for row, original in zip(normalized, questions)])
         _activity(db, course_id, user["id"], f"Created quiz “{title}”.")
     return {"id": quiz_id, "course_id": course_id, "title": title, "due_at": due_at, "status": "draft",
             "time_limit_minutes": time_limit, "attempt_limit": attempt_limit}
@@ -1522,6 +1526,7 @@ def update_quiz(quiz_id: str, data: dict, user=Depends(current_user)):
             replacement = _normalize_questions(questions, quiz_id)
             db.execute("DELETE FROM questions WHERE quiz_id=?", (quiz_id,))
             db.executemany("INSERT INTO questions VALUES(?,?,?,?,?,?,?,?)", replacement)
+            lms_ai_quiz.save_question_notes(db, quiz_id, [(row[0], original) for row, original in zip(replacement, questions)])
         db.execute("""UPDATE quizzes SET title=?,status=?,due_at=?,time_limit_minutes=?,attempt_limit=?
                       WHERE id=?""", (title, status, due_at, time_limit, attempt_limit, quiz_id))
         _activity(db, quiz["course_id"], user["id"], f"{'Published' if status == 'published' else 'Updated'} quiz “{title}”.")
@@ -1591,6 +1596,7 @@ def delete_quiz(quiz_id: str, user=Depends(current_user)):
             raise HTTPException(404, "Quiz not found.")
         if db.execute("SELECT 1 FROM submissions WHERE quiz_id=? LIMIT 1", (quiz_id,)).fetchone():
             raise HTTPException(409, "A quiz with student attempts cannot be deleted.")
+        db.execute("DELETE FROM question_notes WHERE quiz_id=?", (quiz_id,))
         db.execute("DELETE FROM quizzes WHERE id=?", (quiz_id,))
         _activity(db, quiz["course_id"], user["id"], f"Deleted quiz “{quiz['title']}”.")
     return {"success": True}
@@ -1606,12 +1612,14 @@ def get_quiz(quiz_id: str, user=Depends(current_user)):
         if user["role"] == "student" and quiz["status"] != "published":
             raise HTTPException(404, "Quiz not found.")
         questions = db.execute("SELECT * FROM questions WHERE quiz_id=? ORDER BY position", (quiz_id,)).fetchall()
+        notes = lms_ai_quiz.load_question_notes(db, quiz_id) if user["role"] == "instructor" else {}
         result = []
         for row in questions:
             question = {"id": row["id"], "prompt": row["prompt"], "kind": row["kind"],
                         "options": json.loads(row["options_json"]), "points": row["points"]}
             if user["role"] == "instructor":
                 question["answer"] = row["answer_key"]
+                question.update(notes.get(row["id"], {}))
             result.append(question)
         response = {"quiz": dict(quiz), "questions": result}
         if user["role"] == "student":
@@ -1902,12 +1910,16 @@ def list_submissions(course_id: str, user=Depends(current_user)):
                WHERE q.course_id=? ORDER BY s.submitted_at DESC""", (course_id,),
         ).fetchall()
         submissions = []
+        notes_by_quiz = {}
         for row in rows:
             answers = json.loads(row["answers_json"])
             question_rows = db.execute(
                 "SELECT id,prompt,kind,answer_key,points FROM questions WHERE quiz_id=? ORDER BY position",
                 (row["quiz_id"],),
             ).fetchall()
+            if row["quiz_id"] not in notes_by_quiz:
+                notes_by_quiz[row["quiz_id"]] = lms_ai_quiz.load_question_notes(db, row["quiz_id"])
+            notes = notes_by_quiz[row["quiz_id"]]
             keys = ({question["id"]: question["answer_key"] for question in question_rows}
                     if row["status"] == "submitted" else {})
             history = db.execute(
@@ -1918,7 +1930,9 @@ def list_submissions(course_id: str, user=Depends(current_user)):
             submissions.append({**dict(row), "answers": answers, "answer_key": keys,
                                 "max_grade": row["max_grade"] or 0,
                                 "questions": [{"id": question["id"], "prompt": question["prompt"],
-                                               "kind": question["kind"], "points": question["points"]}
+                                               "kind": question["kind"], "points": question["points"],
+                                               "reference": notes.get(question["id"], {}).get("reference", ""),
+                                               "explanation": notes.get(question["id"], {}).get("explanation", "")}
                                               for question in question_rows],
                                 "grade_history": [dict(item) for item in history]})
         return {"submissions": submissions}
@@ -2451,8 +2465,13 @@ def student_analytics(course_id: str, student_id: str, user=Depends(current_user
 
 
 @router.get("/api/lms/lectures/{lecture_id}/quiz-suggestions")
-async def quiz_suggestions(lecture_id: str, user=Depends(current_user)):
+async def quiz_suggestions(lecture_id: str, scope: str = "full", chapter_index: Optional[int] = None,
+                           difficulty: str = "medium", count: int = 6, user=Depends(current_user)):
     _instructor(user)
+    if scope not in ("full", "chapter") or difficulty not in ("easy", "medium", "hard") or not 1 <= count <= 20:
+        raise HTTPException(400, "Choose scope full or chapter, difficulty easy, medium or hard, and 1 to 20 questions.")
+    if scope == "chapter" and chapter_index is None:
+        raise HTTPException(400, "Choose a chapter number for a chapter quiz.")
     with _connect() as db:
         lecture = _lecture(db, lecture_id, user)
         if (lecture["status"] != "published" or lecture["course_status"] != "published"
@@ -2467,6 +2486,17 @@ async def quiz_suggestions(lecture_id: str, user=Depends(current_user)):
     text = "\n".join(str(item.get("text", "")) for item in transcript if isinstance(item, dict))
     if not text.strip():
         raise HTTPException(409, "The lecture transcript contains no text.")
+    if lecture["video_id"] and os.getenv("GOOGLE_API_KEY"):
+        try:
+            result = await asyncio.to_thread(
+                lms_ai_quiz.lecture_ai_suggestions, BASE_DIR, lecture["video_id"], scope, chapter_index,
+                difficulty, "understand", count)
+            return {"questions": result["questions"], "source": "lecture_ai_quiz", "provider": "gemini",
+                    "model": result["metadata"].get("model"), "scope": result["scope"],
+                    "judge": result["metadata"].get("judge")}
+        except Exception as error:
+            logger.warning("AI quiz generator failed (%s: %s); using the simple generator",
+                           type(error).__name__, error)
     import main as slide_app
     processor = slide_app.summary_processor
     processor._refresh_clients()

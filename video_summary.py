@@ -41,3 +41,11 @@ def load_summary(path):
 
 def save_summary(path, result):
     _write_json(path, result)
+    import lecture_db
+    lecture_db.try_sync_summary(
+        path.parent.name,
+        result,
+        language=str(result.get("language") or ""),
+        content_hash=path.stem,
+        target_dir=SUMMARIES_DIR,
+    )

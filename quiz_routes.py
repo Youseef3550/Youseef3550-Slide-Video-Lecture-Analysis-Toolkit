@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from processors.quiz_generator import (
@@ -34,6 +34,20 @@ WEAK_THRESHOLD = 0.6
 PARTIAL_SCORES = (0.0, 0.5, 0.8, 1.0)
 
 router = APIRouter(prefix="/api/quiz", tags=["quiz"])
+
+
+def effective_role(request: Request, role: Optional[str] = None) -> str:
+    """The caller's role comes from the LMS login. Not signed in means student.
+
+    The ``role`` URL parameter can only lower access (an instructor previewing as a student);
+    ``role=instructor`` from the URL grants nothing.
+    """
+    import instructor_lms
+    try:
+        actual = instructor_lms.current_user(request)["role"]
+    except HTTPException:
+        actual = "student"
+    return "student" if role == "student" else actual
 
 
 class GenerateRequest(BaseModel):
@@ -308,8 +322,10 @@ def _overall_feedback(quiz, results, percentage, grade, weak):
 
 
 @router.post("/generate")
-def generate(req: GenerateRequest):
+def generate(req: GenerateRequest, role: str = Depends(effective_role)):
     """Create a quiz from a chapter or section. Returns the student view (no answers)."""
+    if role != "instructor":
+        raise HTTPException(status_code=403, detail="Sign in as an instructor to generate quizzes")
     _check_video_id(req.video_id)
     unknown = [t for t in req.question_types if t not in QUESTION_TYPES]
     if unknown:
@@ -343,7 +359,7 @@ def generate(req: GenerateRequest):
 
 
 @router.get("/list")
-def list_quizzes(video_id: str, role: str = "instructor"):
+def list_quizzes(video_id: str, role: str = Depends(effective_role)):
     """Saved quizzes for one video, newest first."""
     _check_video_id(video_id)
     folder = _quiz_folder(video_id)
@@ -394,7 +410,7 @@ def student_progress(video_id: str):
 
 
 @router.get("/{quiz_id}")
-def get_quiz(quiz_id: str, video_id: str, role: str = "instructor"):
+def get_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     """The quiz for a student to answer. Answers are not included."""
     quiz = _load_full_quiz(video_id, quiz_id)
     if role == "student" and not quiz.get("published", True):
@@ -403,7 +419,7 @@ def get_quiz(quiz_id: str, video_id: str, role: str = "instructor"):
 
 
 @router.post("/{quiz_id}/submit")
-def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = "instructor"):
+def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = Depends(effective_role)):
     """Grade the answers, save the attempt, and return feedback, weak chapters and recommendations."""
     quiz = _load_full_quiz(video_id, quiz_id)
     if role == "student" and not quiz.get("published", True):
@@ -447,7 +463,7 @@ def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = "i
 
 
 @router.get("/{quiz_id}/attempts")
-def list_attempts(quiz_id: str, video_id: str, role: str = "instructor"):
+def list_attempts(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     """Every attempt for this quiz, oldest first. Instructors only."""
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Only instructors can see the attempts")
@@ -493,7 +509,7 @@ def quiz_summary(quiz_id: str, video_id: str):
 
 
 @router.delete("/{quiz_id}")
-def delete_quiz(quiz_id: str, video_id: str, role: str = "instructor"):
+def delete_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     """Delete a quiz and its attempts. Instructors only."""
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Only instructors can delete quizzes")
@@ -505,7 +521,7 @@ def delete_quiz(quiz_id: str, video_id: str, role: str = "instructor"):
 
 
 @router.post("/{quiz_id}/publish")
-def publish_quiz(quiz_id: str, video_id: str, publish: bool = True, role: str = "instructor"):
+def publish_quiz(quiz_id: str, video_id: str, publish: bool = True, role: str = Depends(effective_role)):
     """Make a quiz visible to students, or hide it again as a draft. Instructors only."""
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Only instructors can publish quizzes")

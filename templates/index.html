@@ -134,6 +134,7 @@
             <details id="extraOptionsMenu" class="extra-options">
                 <summary class="btn btn-secondary">Extra options</summary>
                 <div class="extra-options-menu">
+                    <button id="openBatchUploadBtn" class="btn btn-secondary btn-options" type="button">Batch upload videos</button>
                     <button id="manageLibraryBtn" class="btn btn-secondary btn-options" type="button">Manage saved files</button>
                     <button id="openVttBatchBtn" class="btn btn-secondary btn-options" type="button">Translate VTT files</button>
                     <button id="openClipMergeBtn" class="btn btn-secondary btn-options" type="button">Merge video clips</button>
@@ -201,6 +202,33 @@
                     <button id="openMergedProjectBtn" class="btn btn-secondary btn-action" type="button" hidden>Open project</button>
                 </div>
                 <p id="clipMergeStatus" role="status" aria-live="polite"></p>
+            </dialog>
+            <dialog id="batchUploadDialog" class="options-dialog" aria-labelledby="batchUploadHeading">
+                <form method="dialog">
+                    <div class="dialog-header">
+                        <h2 id="batchUploadHeading">Batch upload &amp; playlist queue</h2>
+                        <button class="dialog-close" type="submit" aria-label="Close batch upload">&times;</button>
+                    </div>
+                </form>
+                <label>Playlist / Course title <input id="batchTitle" value="Lecture Playlist" maxlength="150"></label>
+                <label>Select multiple videos (1–20 MP4/MKV/WEBM/MOV)
+                    <input id="batchFilesInput" type="file" accept="video/*" multiple>
+                </label>
+                <label><input id="batchAutoChapters" type="checkbox" checked> Auto-generate chapters after transcription</label>
+                <label><input id="batchAutoSlides" type="checkbox"> Auto-detect slides</label>
+                <label>Smart Highlight after chapters
+                    <select id="batchAutoHighlight">
+                        <option value="none" selected>Off (keep full playback)</option>
+                        <option value="moderate">Balanced (~50% trim: skip filler &amp; silence)</option>
+                        <option value="highlights">Exam cram (core highlights only)</option>
+                    </select>
+                </label>
+                <div class="row-actions">
+                    <button id="startBatchUploadBtn" class="btn btn-primary" type="button">Upload &amp; queue all</button>
+                    <button id="refreshBatchJobsBtn" class="btn btn-secondary" type="button">Refresh queue</button>
+                </div>
+                <p id="batchUploadStatus" role="status" aria-live="polite"></p>
+                <div id="batchJobsList" class="chapter-tools-grid"></div>
             </dialog>
             <dialog id="videoSpeedDialog" class="options-dialog" aria-labelledby="videoSpeedHeading">
                 <form method="dialog"><div class="dialog-header">
@@ -798,6 +826,14 @@
                                         <button id="generateVideoSummaryBtn" class="btn btn-secondary btn-action" type="button" disabled>Generate video summary</button>
                                         <button id="enhanceChaptersBtn" class="btn btn-secondary btn-action" type="button" disabled>Enhance chapters</button>
                                         <button id="reviewDisruptionsBtn" class="btn btn-secondary btn-action" type="button" disabled title="Suggest transcript-supported interruptions for review. Nothing is skipped automatically.">Flag disruptions</button>
+                                        <label for="highlightTrimLevel">Smart Highlight mode</label>
+                                        <select id="highlightTrimLevel">
+                                            <option value="moderate" selected>Balanced (~50% trim: skip filler &amp; silence)</option>
+                                            <option value="highlights">Exam cram (core highlights only)</option>
+                                            <option value="review">Flag unimportant only (no auto-skip)</option>
+                                        </select>
+                                        <button id="autoHighlightBtn" class="btn btn-secondary btn-action" type="button" disabled title="Auto-detect silence and unimportant segments, then skip them during playback">Auto-highlight &amp; skip</button>
+                                        <button id="clearAutoSkipBtn" class="btn btn-secondary btn-action" type="button" disabled title="Remove all playback skips">Clear skips</button>
                                         <label><input type="checkbox" id="chapterSlidesToggle"> Show detected slides in outline</label>
                                     </div>
                                 </details>
@@ -966,6 +1002,7 @@
                         <button id="cancelChapterProjectBtn" class="btn btn-secondary btn-action" type="button" aria-label="Stop creating chapter project" hidden><i class="fas fa-stop" aria-hidden="true"></i></button>
                         <button id="openChapterProjectBtn" class="btn btn-secondary btn-action" type="button" hidden>Open chapter project</button>
                         <p id="chapterNowPlaying" class="chapter-now-playing" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+                        <p id="highlightSummaryBanner" class="chapter-now-playing" role="status" hidden></p>
                         <div class="tab-body" id="chaptersContainer">
                             <div id="summaryStatus" class="summary-status" role="status" aria-live="polite"></div>
                             <p>Click "Generate chapters" to create chapter markers from the transcript.</p>

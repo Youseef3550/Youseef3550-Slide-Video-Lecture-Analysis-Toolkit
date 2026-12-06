@@ -165,6 +165,18 @@ def save_version(video_id, kind, segments, *, source=None, language=None, model=
             _write_json(version_path, payload)
         if _load_index(video_id) != index:
             _write_json(directory / "index.json", index)
+        import lecture_db
+        lecture_db.try_sync_transcript(
+            video_id,
+            entry["id"],
+            segments,
+            kind=kind,
+            source=source or "whisper",
+            language=language or "",
+            model_name=entry.get("model"),
+            created_at=entry.get("created_at"),
+            target_dir=TRANSCRIPTS_DIR,
+        )
         return dict(entry)
 
 

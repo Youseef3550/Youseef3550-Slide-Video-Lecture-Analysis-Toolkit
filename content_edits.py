@@ -706,6 +706,8 @@ def persist_chapters(video_id, content, context, language, selected_language, so
         language=selected_language or None, chapters=content,
     ) if language == selected_language else entry
     transcript_versions._write_json(path, content)
+    import lecture_db
+    lecture_db.try_sync_outline(video_id, content, language=language or "", target_dir=SUMMARIES_DIR)
     return version
 
 

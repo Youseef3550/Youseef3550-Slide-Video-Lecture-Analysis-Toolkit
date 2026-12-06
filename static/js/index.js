@@ -5,6 +5,7 @@ import { initApp } from './main.js';
 import { elements } from './elements.js';
 import { loadUploadedVideo } from './api-module.js';
 import { addSavedCaptionVariation } from './caption-export.js';
+import { initBatchUpload } from './batch-upload.js';
 
 // Example videos that have been pre-processed
 const exampleVideos = [
@@ -105,6 +106,15 @@ document.addEventListener('DOMContentLoaded', () => {
         initExampleVideos();
     } catch (error) {
         console.error('Video selector initialization failed:', error);
+    }
+    try {
+        initBatchUpload();
+    } catch (error) {
+        console.error('Batch upload initialization failed:', error);
+    }
+    const requestedVideoId = new URLSearchParams(window.location.search).get('video_id');
+    if (requestedVideoId) {
+        loadUploadedVideo(requestedVideoId);
     }
     // Size the player to the real video shape so no black bars surround it.
     const player = document.getElementById('videoPlayer');

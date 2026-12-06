@@ -11,6 +11,8 @@ export function initChapterTools() {
     const actions = [
         ['enhanceChaptersBtn', 'chapters', 'enhance'],
         ['reviewDisruptionsBtn', 'chapters', 'review'],
+        ['autoHighlightBtn', 'chapters', 'highlight'],
+        ['clearAutoSkipBtn', 'chapters', 'clear_skips'],
         ['confirmChapterTranslationBtn', 'chapters', 'translate'],
         ['translateSlideTitlesBtn', 'slides', 'translate'],
     ];
@@ -108,9 +110,13 @@ export function initChapterTools() {
             elements.generateSummaryBtn.disabled = true;
             refresh();
             const runningLabel = operation === 'review' ? 'Reviewing possible disruptions'
+                : operation === 'highlight' ? 'Detecting unimportant parts...'
+                : operation === 'clear_skips' ? 'Clearing playback skips...'
                 : operation === 'enhance' ? 'Reviewing topic boundaries...' : 'Translating saved text...';
             const stopElapsed = startProcessButton(button, runningLabel);
             try {
+                const highlightMode = document.getElementById('highlightTrimLevel')?.value || 'moderate';
+                const minGapSeconds = Number(document.getElementById('chapterTranscriptGapSeconds')?.value || 8) || 8;
                 const response = await fetch(`/chapter_tools/${encodeURIComponent(videoId)}`, {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
@@ -121,6 +127,8 @@ export function initChapterTools() {
                         model: elements.summaryModel?.value || null,
                         detail: elements.chapterDetail?.value || 'balanced',
                         instructions: (elements.chapterInstructions?.value || '').trim(),
+                        highlight_mode: highlightMode,
+                        min_gap_seconds: minGapSeconds,
                     }),
                 });
                 const data = await response.json();
@@ -137,8 +145,13 @@ export function initChapterTools() {
                         attachChapterSlides();
                     }
                 }
+                const highlightNotice = data.stats?.skipped_sections
+                    ? `Smart Highlight ready: skipping ${data.stats.skipped_sections} part(s) (${Math.round(data.stats.skipped_seconds)}s trimmed).`
+                    : 'Smart Highlight finished. No unimportant segments needed skipping.';
                 showNotification(sameContext
                     ? operation === 'review' ? 'Review complete. Grey suggestions stay included until you choose to skip them.'
+                        : operation === 'highlight' ? highlightNotice
+                        : operation === 'clear_skips' ? 'All playback skips cleared.'
                         : operation === 'enhance' ? 'Chapters enhanced and saved.' : 'Translation saved. Timing and structure are unchanged.'
                     : 'Result saved for the video and content that were open when you started. Reload it to view the result.',
                 'success');

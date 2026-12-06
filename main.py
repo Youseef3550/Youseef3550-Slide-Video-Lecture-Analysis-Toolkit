@@ -68,6 +68,7 @@ from library_search import router as library_search_router
 import content_edits
 from content_languages import localized_scenes, scene_title
 import video_summary
+import content_store
 from content_history import router as content_history_router, ContentHistoryMiddleware
 from fusion import (
     FusionValidationError,
@@ -87,7 +88,16 @@ load_dotenv()
 async def lifespan(app):
     instructor_lms.init_db()
     transcript_processor.restore_interrupted_speaker_jobs()
-    yield
+    db_sync = asyncio.create_task(content_store.sync_loop(
+        content_store.sync_interval_seconds(), instructor_lms.DB_PATH))
+    try:
+        yield
+    finally:
+        db_sync.cancel()
+        try:
+            await db_sync
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(lifespan=lifespan)
@@ -104,6 +114,8 @@ app.add_middleware(ContentHistoryMiddleware)
 from instructor_lms import router as instructor_lms_router
 import instructor_lms
 app.include_router(instructor_lms_router)
+from db_routes import router as db_router
+app.include_router(db_router)
 
 ensure_app_directories()
 

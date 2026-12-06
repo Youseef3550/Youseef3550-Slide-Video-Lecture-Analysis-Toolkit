@@ -73,6 +73,8 @@ def save_video_metadata(video_id, entry):
         metadata = _read(path, {})
         metadata[video_id] = {**metadata.get(video_id, {}), **entry}
         transcript_versions._write_json(path, metadata)
+        import lecture_db
+        lecture_db.try_sync_video(video_id, metadata[video_id], target_dir=VIDEO_DIR)
 
 
 def _read(path, default=None):

@@ -6,12 +6,9 @@ import { state } from './main.js';
 const API = '/api/quiz';
 let currentQuiz = null;
 let chaptersCache = { videoId: null, chapters: [] };
-let role = 'instructor';  // the Quiz tab is the instructor tool; students use the Profiles tab
-
-// Adds the role to a request. There is no login yet, so this is a simple switch, not security.
-function withRole(url) {
-    return `${url}${url.includes('?') ? '&' : '?'}role=${encodeURIComponent(role)}`;
-}
+let role = 'student';
+let currentUser = null;
+let lmsCourses = [];
 
 function applyRole() {
     const isInstructor = role === 'instructor';
@@ -20,13 +17,37 @@ function applyRole() {
     const del = $('deleteQuizBtn');
     if (del) {
         del.style.display = isInstructor ? '' : 'none';
-        del.disabled = !currentQuiz;
+        del.disabled = !isInstructor || !currentQuiz;
     }
     const nameInput = $('studentName');
     if (nameInput) nameInput.style.display = isInstructor ? 'none' : '';
 }
 
+async function syncAuthSession() {
+    try {
+        const res = await fetch('/api/lms/session');
+        if (!res.ok) return;
+        const data = await res.json();
+        currentUser = data.user || null;
+        role = currentUser?.role === 'instructor' ? 'instructor' : 'student';
+        if (role === 'instructor') {
+            try {
+                const coursesRes = await fetch('/api/lms/courses');
+                if (coursesRes.ok) lmsCourses = await coursesRes.json();
+            } catch {
+                lmsCourses = [];
+            }
+        }
+    } catch {
+        role = 'student';
+        currentUser = null;
+    } finally {
+        applyRole();
+    }
+}
+
 function studentName() {
+    if (currentUser?.name) return currentUser.name;
     const input = $('studentName');
     const name = input ? input.value.trim() : '';
     return name || 'Student';
@@ -124,11 +145,11 @@ async function refreshSaved() {
     select.replaceChildren(el('option', { value: '', text: 'Saved quizzes' }));
     if (!videoId) return;
     try {
-        const items = await request(withRole(`${API}/list?video_id=${encodeURIComponent(videoId)}`));
+        const items = await request(`${API}/list?video_id=${encodeURIComponent(videoId)}`);
         items.forEach((item) => {
             const when = new Date(item.created_at).toLocaleString();
             const level = item.bloom ? ` · ${item.bloom}` : '';
-            const draft = '';
+            const draft = item.published === false ? '[Draft] ' : '';
             select.append(el('option', {
                 value: item.quiz_id,
                 text: `${draft}${item.title} · ${item.question_count} q${level} · ${when}`,
@@ -144,7 +165,7 @@ async function loadSaved(quizId) {
     if (!quizId || !videoId) return;
     setStatus('Loading...');
     try {
-        const quiz = await request(withRole(`${API}/${encodeURIComponent(quizId)}?video_id=${encodeURIComponent(videoId)}`));
+        const quiz = await request(`${API}/${encodeURIComponent(quizId)}?video_id=${encodeURIComponent(videoId)}`);
         renderQuiz(quiz, videoId);
         setStatus(`Loaded: ${quiz.questions.length} questions`);
     } catch (err) {
@@ -184,10 +205,13 @@ async function generateQuiz() {
 
 // ---------- render the quiz ----------
 
-function renderQuiz(quiz, videoId) {
+async function renderQuiz(quiz, videoId) {
     currentQuiz = { quiz, videoId };
     const container = $('quizContainer');
     container.replaceChildren();
+    if (role === 'instructor') {
+        container.append(publishControl(quiz, videoId));
+    }
     container.append(renderTypeBars(quiz));
     container.append(el('h3', { class: 'quiz-title', text: quiz.scope.title }));
     quiz.questions.forEach((q, index) => container.append(renderQuestion(q, index)));
@@ -195,17 +219,20 @@ function renderQuiz(quiz, videoId) {
     submit.addEventListener('click', submitQuiz);
     container.append(submit);
     container.append(el('div', { id: 'quizResults', class: 'quiz-summary' }));
+    if (role === 'instructor') {
+        container.append(await attemptsPanel(quiz, videoId));
+    }
 
     const del = $('deleteQuizBtn');
     if (del) del.disabled = role !== 'instructor';
 }
 
-// Instructor only: who answered this quiz, with their score.
+// Instructor only: who answered this quiz, with their score and manual grade override.
 async function attemptsPanel(quiz, videoId) {
     const box = el('div', { class: 'viz-box' });
-    box.append(el('strong', { text: 'Students who answered' }));
+    box.append(el('strong', { text: 'Student submissions & grading' }));
     try {
-        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/attempts?video_id=${encodeURIComponent(videoId)}&role=instructor`;
+        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/attempts?video_id=${encodeURIComponent(videoId)}`;
         const rows = await request(url);
         if (!rows.length) {
             box.append(el('div', { class: 'viz-muted', text: 'No attempts yet.' }));
@@ -216,6 +243,34 @@ async function attemptsPanel(quiz, videoId) {
             const grade = a.grade ? ` · ${a.grade}` : '';
             const color = a.percentage >= 70 ? 'viz-bar-green' : (a.percentage >= 50 ? 'viz-bar-yellow' : 'viz-bar-red');
             box.append(barRow(`${a.student_name} · ${when}`, a.percentage / 100, `${a.percentage}%${grade}`, color));
+            const controls = el('div', { class: 'viz-row' });
+            const scoreInput = el('input', { type: 'number', min: '0', max: '100', step: '0.5', value: String(a.percentage), style: 'width:80px;' });
+            const fbInput = el('input', { type: 'text', value: a.overall_feedback || '', placeholder: 'Instructor feedback...', style: 'flex:1;' });
+            const saveBtn = el('button', { class: 'btn btn-secondary', type: 'button', text: 'Save grade' });
+            saveBtn.addEventListener('click', async () => {
+                saveBtn.disabled = true;
+                try {
+                    const updated = await request(
+                        `${API}/${encodeURIComponent(quiz.quiz_id)}/attempts/${encodeURIComponent(a.attempt_id)}/grade?video_id=${encodeURIComponent(videoId)}`,
+                        {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                percentage: Number(scoreInput.value),
+                                overall_feedback: fbInput.value,
+                            }),
+                        }
+                    );
+                    setStatus(`Updated grade for ${a.student_name}: ${updated.score.percentage}% (${updated.score.grade})`);
+                    renderQuiz(quiz, videoId);
+                } catch (err) {
+                    setStatus(err.message, 'error');
+                } finally {
+                    saveBtn.disabled = false;
+                }
+            });
+            controls.append(scoreInput, fbInput, saveBtn);
+            box.append(controls);
         });
     } catch (err) {
         box.append(el('div', { class: 'viz-muted', text: err.message }));
@@ -223,17 +278,49 @@ async function attemptsPanel(quiz, videoId) {
     return box;
 }
 
-// Instructor only: publish a draft quiz to students, or hide it again.
-function publishControl(quiz) {
+// Instructor only: publish a draft quiz to students, or send it to an LMS course.
+function publishControl(quiz, videoId) {
     const published = quiz.published !== false;
     const box = el('div', { class: 'viz-box' });
     box.append(el('div', { class: 'viz-muted', text: published
-        ? 'Visible to students.'
-        : 'Draft: students cannot see this quiz yet.' }));
+        ? 'Published: students can see and solve this quiz.'
+        : 'Draft: only instructors can see this quiz.' }));
+    const row = el('div', { class: 'viz-row' });
     const btn = el('button', { class: 'btn btn-secondary', type: 'button',
-        text: published ? 'Unpublish' : 'Publish to students' });
+        text: published ? 'Unpublish (make draft)' : 'Publish to students' });
     btn.addEventListener('click', () => togglePublish(quiz, !published));
-    box.append(btn);
+    row.append(btn);
+    if (lmsCourses.length) {
+        const courseSelect = el('select', {});
+        lmsCourses.forEach((course) => {
+            const opt = el('option', { value: course.id, text: course.title });
+            if (quiz.course_id === course.id) opt.selected = true;
+            courseSelect.append(opt);
+        });
+        const lmsBtn = el('button', { class: 'btn btn-primary', type: 'button', text: quiz.lms_quiz_id ? 'Update in LMS Course' : 'Publish to LMS Course' });
+        lmsBtn.addEventListener('click', async () => {
+            lmsBtn.disabled = true;
+            try {
+                const res = await postJson(`${API}/${encodeURIComponent(quiz.quiz_id)}/publish-to-course`, {
+                    video_id: videoId,
+                    course_id: courseSelect.value,
+                    publish_lms: true,
+                });
+                quiz.published = true;
+                quiz.course_id = res.course_id;
+                quiz.lms_quiz_id = res.lms_quiz_id;
+                setStatus('Quiz published to LMS course and Gradebook.');
+                renderQuiz(quiz, videoId);
+                refreshSaved();
+            } catch (err) {
+                setStatus(err.message, 'error');
+            } finally {
+                lmsBtn.disabled = false;
+            }
+        });
+        row.append(courseSelect, lmsBtn);
+    }
+    box.append(row);
     return box;
 }
 
@@ -241,7 +328,7 @@ async function togglePublish(quiz, publish) {
     if (!currentQuiz) return;
     const videoId = currentQuiz.videoId;
     try {
-        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/publish?video_id=${encodeURIComponent(videoId)}&publish=${publish}&role=instructor`;
+        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/publish?video_id=${encodeURIComponent(videoId)}&publish=${publish}`;
         const data = await request(url, { method: 'POST' });
         quiz.published = data.published;
         setStatus(data.published ? 'Published to students.' : 'Unpublished (draft).');
@@ -331,7 +418,7 @@ async function submitQuiz() {
     btn.disabled = true;
     setStatus('Grading... short answers are checked by AI.');
     try {
-        const url = withRole(`${API}/${encodeURIComponent(quiz.quiz_id)}/submit?video_id=${encodeURIComponent(videoId)}`);
+        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/submit?video_id=${encodeURIComponent(videoId)}`;
         const attempt = await postJson(url, { answers: collectAnswers(), student_name: studentName() });
         await showResults(attempt);
         const grade = attempt.score.grade ? ` · Grade ${attempt.score.grade}` : '';
@@ -499,7 +586,7 @@ async function deleteQuiz() {
     const { quiz, videoId } = currentQuiz;
     if (!window.confirm('Delete this quiz and all of its attempts?')) return;
     try {
-        await request(withRole(`${API}/${encodeURIComponent(quiz.quiz_id)}?video_id=${encodeURIComponent(videoId)}`), {
+        await request(`${API}/${encodeURIComponent(quiz.quiz_id)}?video_id=${encodeURIComponent(videoId)}`, {
             method: 'DELETE',
         });
         currentQuiz = null;
@@ -556,14 +643,15 @@ function init() {
     $('quizSaved').addEventListener('change', (e) => loadSaved(e.target.value));
     const del = $('deleteQuizBtn');
     if (del) del.addEventListener('click', deleteQuiz);
-    document.querySelector('.tab-btn[data-tab="quiz"]')?.addEventListener('click', () => {
+    document.querySelector('.tab-btn[data-tab="quiz"]')?.addEventListener('click', async () => {
+        await syncAuthSession();
         refreshScopes();
         refreshSaved();
     });
     const progressBtn = el('button', { class: 'btn btn-secondary', type: 'button', text: 'My progress' });
     progressBtn.addEventListener('click', showProgress);
     if (del) del.parentElement.insertBefore(progressBtn, del);
-    applyRole();
+    syncAuthSession();
 }
 
 init();

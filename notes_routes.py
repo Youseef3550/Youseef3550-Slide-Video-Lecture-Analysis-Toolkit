@@ -1,12 +1,13 @@
-"""Notes and summary API (backed by SQLite lecture_notes + JSON fallback)."""
+"""Notes and summary API (per-user SQLite lecture_notes + JSON fallback)."""
 
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy import inspect, text
 
 from database import session_scope
 from lms_models import LectureNote
@@ -28,19 +29,64 @@ def _check_video_id(video_id):
         raise HTTPException(status_code=400, detail="Invalid video_id")
 
 
-def _notes_path(video_id):
-    return BASE_DIR / "static" / "notes" / f"{video_id}.json"
+def _owner_id(request: Request | None) -> str:
+    if request is None:
+        return "anonymous"
+    import instructor_lms
+
+    user = instructor_lms.optional_current_user(request)
+    return user["id"] if user else "anonymous"
+
+
+def _note_pk(video_id: str, owner_id: str) -> str:
+    return f"{video_id}:{owner_id}"
+
+
+def _notes_path(video_id: str, owner_id: str = "anonymous") -> Path:
+    if owner_id == "anonymous":
+        return BASE_DIR / "static" / "notes" / f"{video_id}.json"
+    safe_owner = re.sub(r"[^A-Za-z0-9_-]", "_", owner_id)
+    return BASE_DIR / "static" / "notes" / f"{video_id}_{safe_owner}.json"
 
 
 def _ensure_table():
     with session_scope() as session:
-        LectureNote.__table__.create(session.get_bind(), checkfirst=True)
+        bind = session.get_bind()
+        inspector = inspect(bind)
+        if "lecture_notes" not in inspector.get_table_names():
+            LectureNote.__table__.create(bind, checkfirst=True)
+            return
+        cols = {c["name"] for c in inspector.get_columns("lecture_notes")}
+        if "user_id" not in cols or "id" not in cols:
+            old_rows = bind.execute(
+                text("SELECT video_id, notes, summary, updated_at, summary_updated_at FROM lecture_notes")
+            ).fetchall()
+            bind.execute(text("DROP TABLE lecture_notes"))
+            LectureNote.__table__.create(bind, checkfirst=True)
+            for row in old_rows:
+                vid = row[0]
+                bind.execute(
+                    text(
+                        "INSERT INTO lecture_notes (id, video_id, user_id, notes, summary, updated_at, summary_updated_at) "
+                        "VALUES (:id, :video_id, :user_id, :notes, :summary, :updated_at, :summary_updated_at)"
+                    ),
+                    {
+                        "id": f"{vid}:anonymous",
+                        "video_id": vid,
+                        "user_id": "anonymous",
+                        "notes": row[1] or "",
+                        "summary": row[2] or "",
+                        "updated_at": row[3],
+                        "summary_updated_at": row[4],
+                    },
+                )
 
 
-def _read(video_id):
+def _read(video_id: str, owner_id: str = "anonymous"):
     _ensure_table()
+    pk = _note_pk(video_id, owner_id)
     with session_scope() as session:
-        row = session.get(LectureNote, video_id)
+        row = session.get(LectureNote, pk)
         if row is not None:
             return {
                 "notes": row.notes,
@@ -49,22 +95,25 @@ def _read(video_id):
                 "summary_updated_at": row.summary_updated_at,
             }
 
-    path = _notes_path(video_id)
+    path = _notes_path(video_id, owner_id)
     if not path.exists():
         return {"notes": "", "summary": "", "updated_at": None, "summary_updated_at": None}
     data = json.loads(path.read_text(encoding="utf-8"))
-    _save_db(video_id, data)
+    _save_db(video_id, owner_id, data)
     return data
 
 
-def _save_db(video_id, data):
+def _save_db(video_id: str, owner_id: str, data: dict):
     _ensure_table()
+    pk = _note_pk(video_id, owner_id)
     with session_scope() as session:
-        row = session.get(LectureNote, video_id)
+        row = session.get(LectureNote, pk)
         if row is None:
             session.add(
                 LectureNote(
+                    id=pk,
                     video_id=video_id,
+                    user_id=owner_id,
                     notes=str(data.get("notes") or ""),
                     summary=str(data.get("summary") or ""),
                     updated_at=data.get("updated_at"),
@@ -78,9 +127,9 @@ def _save_db(video_id, data):
             row.summary_updated_at = data.get("summary_updated_at")
 
 
-def _write(video_id, data):
-    _save_db(video_id, data)
-    path = _notes_path(video_id)
+def _write(video_id: str, owner_id: str, data: dict):
+    _save_db(video_id, owner_id, data)
+    path = _notes_path(video_id, owner_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -97,24 +146,27 @@ def _strip_fences(text):
 
 
 @router.get("/{video_id}")
-def get_notes(video_id: str):
+def get_notes(video_id: str, request: Request):
     _check_video_id(video_id)
-    return _read(video_id)
+    owner_id = _owner_id(request)
+    return _read(video_id, owner_id)
 
 
 @router.put("/{video_id}")
-def save_notes(video_id: str, body: NotesBody):
+def save_notes(video_id: str, body: NotesBody, request: Request):
     _check_video_id(video_id)
-    data = _read(video_id)
+    owner_id = _owner_id(request)
+    data = _read(video_id, owner_id)
     data["notes"] = body.notes
     data["updated_at"] = _now()
-    _write(video_id, data)
+    _write(video_id, owner_id, data)
     return data
 
 
 @router.post("/{video_id}/summary")
-def create_summary(video_id: str):
+def create_summary(video_id: str, request: Request):
     _check_video_id(video_id)
+    owner_id = _owner_id(request)
 
     transcript_path = BASE_DIR / "static" / "transcripts" / f"{video_id}_whisper.json"
     if not transcript_path.exists():
@@ -138,8 +190,8 @@ def create_summary(video_id: str):
     if not summary:
         raise HTTPException(status_code=502, detail="The model returned an empty summary")
 
-    stored = _read(video_id)
+    stored = _read(video_id, owner_id)
     stored["summary"] = summary
     stored["summary_updated_at"] = _now()
-    _write(video_id, stored)
+    _write(video_id, owner_id, stored)
     return stored

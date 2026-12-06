@@ -226,7 +226,9 @@ class BatchUploadItem(Base):
 class LectureNote(Base):
     __tablename__ = "lecture_notes"
 
-    video_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    id: Mapped[str] = mapped_column(String(140), primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False, default="anonymous", index=True)
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     updated_at: Mapped[str | None] = mapped_column(String, nullable=True)

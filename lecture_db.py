@@ -599,12 +599,21 @@ def backfill_from_disk(
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    vid_key = path.stem
+                    owner_key = "anonymous"
+                    if "_" in path.stem and len(path.stem.rsplit("_", 1)[0]) >= 6:
+                        maybe_vid, maybe_owner = path.stem.rsplit("_", 1)
+                        if len(maybe_owner) >= 16:
+                            vid_key, owner_key = maybe_vid, maybe_owner
+                    pk = f"{vid_key}:{owner_key}"
                     with session_scope(db_path) as session:
-                        row = session.get(LectureNote, path.stem)
+                        row = session.get(LectureNote, pk)
                         if row is None:
                             session.add(
                                 LectureNote(
-                                    video_id=path.stem,
+                                    id=pk,
+                                    video_id=vid_key,
+                                    user_id=owner_key,
                                     notes=str(data.get("notes") or ""),
                                     summary=str(data.get("summary") or ""),
                                     updated_at=data.get("updated_at"),

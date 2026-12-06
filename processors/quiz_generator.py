@@ -63,36 +63,77 @@ def _parse_json(text):
     return json.loads(cleaned)
 
 
+def _call_groq(prompt, temperature=0.2):
+    import urllib.request
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY is not set in .env")
+    models = []
+    for m in (os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b"), "llama-3.3-70b-versatile"):
+        if m and m not in models:
+            models.append(m)
+    last_error = None
+    for model in models:
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {groq_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "LectureSeek/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"] or ""
+        except Exception as error:
+            last_error = error
+    raise RuntimeError(f"Groq failed: {last_error}")
+
+
 def call_gemini(prompt, temperature=0.2):
-    """Try the main model first. When it is busy (429 or 503), wait and retry, then fall back."""
-    api_key = os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        raise RuntimeError("GOOGLE_API_KEY is not set in .env")
+    """Use Groq when configured for fast generation, or Gemini with fast fallback to Groq."""
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if groq_key and os.getenv("QUIZ_PREFER_GROQ", "1") != "0":
+        return _call_groq(prompt, temperature=temperature)
+
+    api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not api_key or api_key == "your_api_key_here":
+        if groq_key:
+            return _call_groq(prompt, temperature=temperature)
+        raise RuntimeError("Neither GROQ_API_KEY nor GOOGLE_API_KEY is set in .env")
+
     client = genai.Client(api_key=api_key)
     models = [os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), *FALLBACK_MODELS]
     last_error = None
     for model in models:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=temperature,
-                        response_mime_type="application/json",
-                    ),
-                )
-                return response.text
-            except genai_errors.APIError as error:
-                last_error = error
-                if error.code == 404:
-                    break  # this model is retired for new users, try the next one
-                if error.code not in (429, 503):
-                    raise
-                print(f"{model} is busy (HTTP {error.code}), retrying...")
-                time.sleep(5 * (attempt + 1))
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=temperature,
+                    response_mime_type="application/json",
+                ),
+            )
+            return response.text
+        except genai_errors.APIError as error:
+            last_error = error
+            if error.code in (404, 429, 503):
+                continue
+            raise
+    if groq_key:
+        return _call_groq(prompt, temperature=temperature)
     raise RuntimeError(f"All Gemini models are busy right now: {last_error}")
-
 
 class ModelOutputError(RuntimeError):
     """The model replied, but not with usable JSON, even after a retry."""

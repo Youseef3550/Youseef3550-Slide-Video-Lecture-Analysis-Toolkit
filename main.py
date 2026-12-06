@@ -68,7 +68,8 @@ from library_search import router as library_search_router
 import content_edits
 from content_languages import localized_scenes, scene_title
 import video_summary
-import content_store
+import lecture_db
+import batch_uploads
 from content_history import router as content_history_router, ContentHistoryMiddleware
 from fusion import (
     FusionValidationError,
@@ -87,17 +88,9 @@ load_dotenv()
 @asynccontextmanager
 async def lifespan(app):
     instructor_lms.init_db()
+    lecture_db.ensure_tables(instructor_lms.DB_PATH)
     transcript_processor.restore_interrupted_speaker_jobs()
-    db_sync = asyncio.create_task(content_store.sync_loop(
-        content_store.sync_interval_seconds(), instructor_lms.DB_PATH))
-    try:
-        yield
-    finally:
-        db_sync.cancel()
-        try:
-            await db_sync
-        except asyncio.CancelledError:
-            pass
+    yield
 
 
 app = FastAPI(lifespan=lifespan)
@@ -114,8 +107,8 @@ app.add_middleware(ContentHistoryMiddleware)
 from instructor_lms import router as instructor_lms_router
 import instructor_lms
 app.include_router(instructor_lms_router)
-from db_routes import router as db_router
-app.include_router(db_router)
+app.include_router(lecture_db.router)
+app.include_router(batch_uploads.router)
 
 ensure_app_directories()
 
@@ -1548,7 +1541,7 @@ async def chapter_tools(video_id: str, request: Request):
     data = await request.json()
     kind = data.get("kind")
     operation = data.get("operation")
-    if kind not in ("chapters", "slides") or operation not in ("enhance", "translate", "review"):
+    if kind not in ("chapters", "slides") or operation not in ("enhance", "translate", "review", "auto_highlight", "clear_skips"):
         raise HTTPException(400, "Invalid content action.")
     language = data.get("language", "")
     selected_language = data.get("transcript_language", "")
@@ -1559,7 +1552,7 @@ async def chapter_tools(video_id: str, request: Request):
             video_id, kind, language, source, version_id, selected_language,
         )
         revision = content_edits._revision(original)
-        target = language if operation in ("enhance", "review") else data.get("target_language")
+        target = language if operation in ("enhance", "review", "auto_highlight", "clear_skips") else data.get("target_language")
         if target == "transcript":
             transcript = context[1] if context else content_edits._snapshot(
                 video_id, "transcript", selected_language, source, version_id, selected_language,
@@ -1572,7 +1565,12 @@ async def chapter_tools(video_id: str, request: Request):
     if not original:
         raise HTTPException(400, "Load saved content before using this action.")
     try:
-        if operation in ("enhance", "review"):
+        if operation == "clear_skips":
+            if kind != "chapters":
+                raise HTTPException(400, "Clearing skips applies to chapters and sections.")
+            content = summary_processor.clear_highlight_skips(original)
+            content = [{**chapter, "user_edited": True} for chapter in content]
+        elif operation in ("enhance", "review", "auto_highlight"):
             if kind != "chapters":
                 raise HTTPException(400, "Enhancement applies to chapters and sections.")
             summary_processor._refresh_clients()
@@ -1582,6 +1580,11 @@ async def chapter_tools(video_id: str, request: Request):
             provider, model = chain[0]
             if operation == "review":
                 content = await summary_processor.review_disruptions(original, context[1], provider, model)
+            elif operation == "auto_highlight":
+                mode = data.get("mode", "moderate")
+                content = await summary_processor.auto_highlight_chapters(
+                    original, context[1], provider, model, mode=mode
+                )
             else:
                 content = await summary_processor.enhance_chapters(
                     original, provider, model,
@@ -1656,7 +1659,8 @@ async def chapter_tools(video_id: str, request: Request):
                 )
             else:
                 transcript_versions._write_json(SCENES_DIR / f"{video_id}.json", content)
-        return {"success": True, "content": content, "language": target}
+        stats = summary_processor.highlight_stats(content, context[1]) if kind == "chapters" and context and context[1] else None
+        return {"success": True, "content": content, "language": target, "highlight_stats": stats}
     except HTTPException:
         raise
     except Exception as error:

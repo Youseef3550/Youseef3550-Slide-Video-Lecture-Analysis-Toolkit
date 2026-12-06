@@ -122,6 +122,14 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'submitted' CHECK(status IN ('in_progress','submitted','expired')),
                 grading_status TEXT NOT NULL DEFAULT 'graded' CHECK(grading_status IN ('pending','graded'))
             );
+            CREATE TABLE IF NOT EXISTS question_notes (
+                question_id TEXT PRIMARY KEY,
+                quiz_id TEXT NOT NULL,
+                explanation TEXT NOT NULL DEFAULT '',
+                reference TEXT NOT NULL DEFAULT '',
+                source_timestamp TEXT NOT NULL DEFAULT '',
+                source_text TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS submission_grade_history (
                 id TEXT PRIMARY KEY, submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
                 grade REAL NOT NULL, feedback TEXT NOT NULL, grader_id TEXT REFERENCES users(id) ON DELETE SET NULL,
@@ -336,6 +344,13 @@ def current_user(request: Request):
         if claims and (claims["sub"] != row.id or claims["role"] != row.role):
             raise HTTPException(401, "Your access token is no longer valid.")
         return {"id": row.id, "name": row.name, "email": row.email, "role": row.role}
+
+
+def optional_current_user(request: Request):
+    try:
+        return current_user(request)
+    except HTTPException:
+        return None
 
 
 def _instructor(user):

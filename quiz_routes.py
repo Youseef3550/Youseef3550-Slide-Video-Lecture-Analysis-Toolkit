@@ -17,6 +17,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+import lecture_db
 from processors.quiz_generator import (
     BLOOM_GUIDE,
     QUESTION_TYPES,
@@ -28,6 +29,7 @@ from processors.quiz_generator import (
 from processors.quiz_processor import parse_timestamp
 
 BASE_DIR = Path(__file__).resolve().parent
+_DEFAULT_BASE_DIR = BASE_DIR
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 PASS_THRESHOLD = 0.7
 WEAK_THRESHOLD = 0.6
@@ -66,6 +68,18 @@ class SubmitRequest(BaseModel):
     student_name: str = "Student"
 
 
+class PublishToCourseRequest(BaseModel):
+    video_id: str
+    course_id: str
+    publish_lms: bool = True
+
+
+class GradeAttemptRequest(BaseModel):
+    percentage: float = Field(ge=0.0, le=100.0)
+    grade: Optional[str] = None
+    overall_feedback: Optional[str] = None
+
+
 def _check_video_id(video_id):
     if not VIDEO_ID_PATTERN.match(video_id):
         raise HTTPException(status_code=400, detail="Invalid video_id")
@@ -82,9 +96,25 @@ def _load_full_quiz(video_id, quiz_id):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid quiz_id")
     path = _quiz_folder(video_id) / f"{quiz_id}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Quiz not found")
-    return json.loads(path.read_text(encoding="utf-8"))
+    if path.exists():
+        quiz = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        quiz = lecture_db.get_ai_quiz_record(video_id, quiz_id)
+        if quiz is None:
+            raise HTTPException(status_code=404, detail="Quiz not found")
+    # Merge DB link fields if present
+    try:
+        db_rec = lecture_db.get_ai_quiz_record(video_id, quiz_id)
+    except Exception:
+        db_rec = None
+    if db_rec:
+        if db_rec.get("course_id") and not quiz.get("course_id"):
+            quiz["course_id"] = db_rec["course_id"]
+        if db_rec.get("lms_quiz_id") and not quiz.get("lms_quiz_id"):
+            quiz["lms_quiz_id"] = db_rec["lms_quiz_id"]
+        if db_rec.get("published") and not quiz.get("published"):
+            quiz["published"] = db_rec["published"]
+    return quiz
 
 
 def _attempt_files(video_id, quiz_id):
@@ -321,8 +351,67 @@ def _overall_feedback(quiz, results, percentage, grade, weak):
     return _fallback_feedback(percentage, grade, weak)
 
 
+def _map_lms_question_kind(qtype: str) -> str:
+    if qtype == "mcq":
+        return "multiple_choice"
+    if qtype == "true_false":
+        return "true_false"
+    return "short_answer"
+
+
+def _sync_lms_quiz(db, instructor_lms, quiz: dict, course_id: str, publish_lms: bool) -> str:
+    now = instructor_lms._now()
+    lms_quiz_id = quiz.get("lms_quiz_id") or instructor_lms._id()
+    title = (quiz.get("scope", {}).get("title") or "Lecture quiz")[:200]
+    status = "published" if publish_lms else "draft"
+
+    existing = db.execute("SELECT id FROM quizzes WHERE id=?", (lms_quiz_id,)).fetchone()
+    if existing is None:
+        db.execute(
+            """INSERT INTO quizzes(id,course_id,title,due_at,status,created_at,time_limit_minutes,attempt_limit)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (lms_quiz_id, course_id, title, None, status, now, None, 5),
+        )
+    else:
+        db.execute(
+            "UPDATE quizzes SET course_id=?,title=?,status=? WHERE id=?",
+            (course_id, title, status, lms_quiz_id),
+        )
+
+    has_subs = db.execute("SELECT 1 FROM submissions WHERE quiz_id=? LIMIT 1", (lms_quiz_id,)).fetchone()
+    if not has_subs:
+        db.execute("DELETE FROM questions WHERE quiz_id=?", (lms_quiz_id,))
+        questions = quiz.get("questions") or []
+        n = max(1, len(questions))
+        per_q = round(10.0 / n, 4)
+        for idx, q in enumerate(questions):
+            pts = round(10.0 - per_q * (n - 1), 4) if idx == n - 1 else per_q
+            raw_opts = q.get("options") or []
+            opts = [
+                f"{o.get('key')}: {o.get('text')}" if isinstance(o, dict) else str(o)
+                for o in raw_opts
+            ]
+            answer_key = str(q.get("correct_answer") or q.get("model_answer") or "")
+            qid = f"{lms_quiz_id}:{q.get('id', idx)}"
+            db.execute(
+                """INSERT INTO questions(id,quiz_id,prompt,kind,options_json,answer_key,points,position)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    qid,
+                    lms_quiz_id,
+                    str(q.get("question") or "")[:2000],
+                    _map_lms_question_kind(q.get("type", "short_answer")),
+                    json.dumps(opts, ensure_ascii=False),
+                    answer_key,
+                    pts,
+                    idx,
+                ),
+            )
+    return lms_quiz_id
+
+
 @router.post("/generate")
-def generate(req: GenerateRequest, role: str = Depends(effective_role)):
+def generate(req: GenerateRequest, request: Request, role: str = Depends(effective_role)):
     """Create a quiz from a chapter or section. Returns the student view (no answers)."""
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Sign in as an instructor to generate quizzes")
@@ -355,6 +444,17 @@ def generate(req: GenerateRequest, role: str = Depends(effective_role)):
 
     quiz["published"] = False
     save_quiz(BASE_DIR, req.video_id, quiz)
+    import instructor_lms
+    user = instructor_lms.optional_current_user(request)
+    try:
+        lecture_db.ensure_tables()
+        lecture_db.save_ai_quiz_record(
+            req.video_id,
+            quiz,
+            created_by=user["id"] if user else None,
+        )
+    except Exception:
+        pass
     return student_view(quiz)
 
 
@@ -363,23 +463,47 @@ def list_quizzes(video_id: str, role: str = Depends(effective_role)):
     """Saved quizzes for one video, newest first."""
     _check_video_id(video_id)
     folder = _quiz_folder(video_id)
-    if not folder.exists():
-        return []
-    items = []
-    for path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        quiz = json.loads(path.read_text(encoding="utf-8"))
-        published = quiz.get("published", True)
-        if role == "student" and not published:
-            continue
-        items.append({
-            "quiz_id": quiz["quiz_id"],
-            "published": published,
-            "title": quiz["scope"]["title"],
-            "difficulty": quiz["config"]["difficulty"],
-            "bloom": quiz["config"].get("bloom"),
-            "question_count": len(quiz["questions"]),
-            "created_at": quiz["metadata"]["created_at"],
-        })
+    by_id: dict[str, dict] = {}
+    if folder.exists():
+        for path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            quiz = json.loads(path.read_text(encoding="utf-8"))
+            published = quiz.get("published", True)
+            if role == "student" and not published:
+                continue
+            by_id[quiz["quiz_id"]] = {
+                "quiz_id": quiz["quiz_id"],
+                "published": published,
+                "course_id": quiz.get("course_id"),
+                "lms_quiz_id": quiz.get("lms_quiz_id"),
+                "title": quiz["scope"]["title"],
+                "difficulty": quiz["config"]["difficulty"],
+                "bloom": quiz["config"].get("bloom"),
+                "question_count": len(quiz["questions"]),
+                "created_at": quiz["metadata"]["created_at"],
+            }
+    try:
+        for quiz in lecture_db.list_ai_quiz_records(video_id, include_unpublished=(role != "student")):
+            qid = quiz["quiz_id"]
+            if qid not in by_id:
+                by_id[qid] = {
+                    "quiz_id": qid,
+                    "published": quiz.get("published", False),
+                    "course_id": quiz.get("course_id"),
+                    "lms_quiz_id": quiz.get("lms_quiz_id"),
+                    "title": quiz["scope"]["title"],
+                    "difficulty": quiz["config"]["difficulty"],
+                    "bloom": quiz["config"].get("bloom"),
+                    "question_count": len(quiz["questions"]),
+                    "created_at": quiz["metadata"]["created_at"],
+                }
+            else:
+                by_id[qid]["published"] = quiz.get("published", by_id[qid]["published"])
+                by_id[qid]["course_id"] = quiz.get("course_id") or by_id[qid].get("course_id")
+                by_id[qid]["lms_quiz_id"] = quiz.get("lms_quiz_id") or by_id[qid].get("lms_quiz_id")
+    except Exception:
+        pass
+    items = list(by_id.values())
+    items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
     return items
 
 
@@ -418,8 +542,55 @@ def get_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     return student_view(quiz)
 
 
+@router.post("/{quiz_id}/publish-to-course")
+def publish_quiz_to_course(
+    quiz_id: str,
+    body: PublishToCourseRequest,
+    request: Request,
+    role: str = Depends(effective_role),
+):
+    """Publish an AI quiz to an LMS course so student attempts sync into the LMS gradebook."""
+    if role != "instructor":
+        raise HTTPException(status_code=403, detail="Only instructors can publish quizzes to a course")
+    import instructor_lms
+    user = instructor_lms.current_user(request)
+    quiz = _load_full_quiz(body.video_id, quiz_id)
+
+    with instructor_lms._connect() as db:
+        instructor_lms._course(db, body.course_id, user, instructor=True)
+        lms_quiz_id = _sync_lms_quiz(db, instructor_lms, quiz, body.course_id, body.publish_lms)
+
+    quiz["published"] = True
+    quiz["course_id"] = body.course_id
+    quiz["lms_quiz_id"] = lms_quiz_id
+    path = _quiz_folder(body.video_id) / f"{quiz_id}.json"
+    if path.parent.exists():
+        path.write_text(json.dumps(quiz, ensure_ascii=False, indent=2), encoding="utf-8")
+    lecture_db.ensure_tables()
+    lecture_db.save_ai_quiz_record(
+        body.video_id,
+        quiz,
+        created_by=user["id"],
+        course_id=body.course_id,
+        lms_quiz_id=lms_quiz_id,
+    )
+    return {
+        "quiz_id": quiz_id,
+        "video_id": body.video_id,
+        "course_id": body.course_id,
+        "lms_quiz_id": lms_quiz_id,
+        "published": True,
+    }
+
+
 @router.post("/{quiz_id}/submit")
-def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = Depends(effective_role)):
+def submit_quiz(
+    quiz_id: str,
+    video_id: str,
+    body: SubmitRequest,
+    request: Request,
+    role: str = Depends(effective_role),
+):
     """Grade the answers, save the attempt, and return feedback, weak chapters and recommendations."""
     quiz = _load_full_quiz(video_id, quiz_id)
     if role == "student" and not quiz.get("published", True):
@@ -441,12 +612,16 @@ def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = De
     weak = _weak_chapters({"results": results}, chapters)
     overall, recommendations = _overall_feedback(quiz, results, percentage, grade, weak)
 
-    name = (body.student_name or "").strip()[:60] or "Student"
+    import instructor_lms
+    user = instructor_lms.optional_current_user(request)
+    student_id = user["id"] if user else None
+    name = (user["name"] if user else body.student_name or "").strip()[:60] or "Student"
+    now = datetime.now(timezone.utc).isoformat()
     attempt = {
         "attempt_id": str(uuid.uuid4()),
         "quiz_id": quiz_id,
         "student_name": name,
-        "submitted_at": datetime.now(timezone.utc).isoformat(),
+        "submitted_at": now,
         "score": {"percentage": percentage, "grade": grade, "graded": len(graded), "total": len(results)},
         "overall_feedback": overall,
         "recommendations": recommendations,
@@ -454,12 +629,151 @@ def submit_quiz(quiz_id: str, video_id: str, body: SubmitRequest, role: str = De
         "results": results,
     }
 
+    lms_submission_id = None
+    lms_quiz_id = quiz.get("lms_quiz_id")
+    if lms_quiz_id and student_id:
+        with instructor_lms._connect() as db:
+            max_row = db.execute("SELECT SUM(points) FROM questions WHERE quiz_id=?", (lms_quiz_id,)).fetchone()
+            max_grade = float(max_row[0]) if max_row and max_row[0] is not None else 10.0
+            scaled_grade = round((percentage / 100.0) * max_grade, 2) if graded else None
+            attempt_num = (
+                db.execute(
+                    "SELECT COUNT(*) FROM submissions WHERE quiz_id=? AND student_id=?",
+                    (lms_quiz_id, student_id),
+                ).fetchone()[0]
+                + 1
+            )
+            lms_submission_id = instructor_lms._id()
+            mapped_answers = {
+                f"{lms_quiz_id}:{qid}": ans
+                for qid, ans in body.answers.items()
+            }
+            grading_status = "graded" if len(graded) == len(results) else "pending"
+            db.execute(
+                """INSERT INTO submissions
+                   (id,quiz_id,student_id,answers_json,grade,feedback,submitted_at,started_at,attempt_number,status,grading_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    lms_submission_id,
+                    lms_quiz_id,
+                    student_id,
+                    json.dumps(mapped_answers, ensure_ascii=False),
+                    scaled_grade,
+                    overall,
+                    now,
+                    now,
+                    attempt_num,
+                    "submitted",
+                    grading_status,
+                ),
+            )
+            if scaled_grade is not None:
+                db.execute(
+                    """INSERT INTO submission_grade_history
+                       (id,submission_id,grade,feedback,grader_id,source,created_at)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (instructor_lms._id(), lms_submission_id, scaled_grade, overall, None, "automatic", now),
+                )
+        attempt["lms_submission_id"] = lms_submission_id
+
     attempts_dir = _quiz_folder(video_id) / "attempts"
     attempts_dir.mkdir(parents=True, exist_ok=True)
     (attempts_dir / f"{attempt['attempt_id']}.json").write_text(
         json.dumps(attempt, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    try:
+        lecture_db.ensure_tables()
+        lecture_db.save_ai_quiz_attempt_record(
+            video_id,
+            attempt,
+            student_id=student_id,
+            lms_submission_id=lms_submission_id,
+        )
+    except Exception:
+        pass
     return attempt
+
+
+@router.put("/{quiz_id}/attempts/{attempt_id}/grade")
+def override_attempt_grade(
+    quiz_id: str,
+    attempt_id: str,
+    video_id: str,
+    body: GradeAttemptRequest,
+    request: Request,
+    role: str = Depends(effective_role),
+):
+    """Instructor grade override for an AI quiz attempt; syncs back to LMS submissions."""
+    if role != "instructor":
+        raise HTTPException(status_code=403, detail="Only instructors can grade attempts")
+    import instructor_lms
+    user = instructor_lms.current_user(request)
+    _load_full_quiz(video_id, quiz_id)
+
+    percentage = round(float(body.percentage), 1)
+    letter = (body.grade or "").strip() or _letter(percentage)
+
+    existing_db = None
+    for item in lecture_db.list_ai_quiz_attempt_records(video_id, quiz_id):
+        if item["attempt_id"] == attempt_id:
+            existing_db = item
+            break
+
+    file_pair = None
+    for path, data in _attempt_files(video_id, quiz_id):
+        if data["attempt_id"] == attempt_id:
+            file_pair = (path, data)
+            break
+
+    if existing_db is None and file_pair is None:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+
+    feedback = (
+        body.overall_feedback
+        if body.overall_feedback is not None
+        else (existing_db or file_pair[1]).get("overall_feedback", "")
+    )
+    lms_submission_id = (existing_db or {}).get("lms_submission_id") or (
+        file_pair[1].get("lms_submission_id") if file_pair else None
+    )
+
+    updated = lecture_db.update_ai_quiz_attempt_grade_record(
+        video_id,
+        quiz_id,
+        attempt_id,
+        percentage=percentage,
+        grade=letter,
+        overall_feedback=feedback,
+    )
+
+    if file_pair is not None:
+        path, data = file_pair
+        data["score"]["percentage"] = percentage
+        data["score"]["grade"] = letter
+        data["overall_feedback"] = feedback
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if updated is None:
+            updated = data
+
+    if lms_submission_id:
+        with instructor_lms._connect() as db:
+            sub = db.execute("SELECT quiz_id FROM submissions WHERE id=?", (lms_submission_id,)).fetchone()
+            if sub is not None:
+                max_row = db.execute("SELECT SUM(points) FROM questions WHERE quiz_id=?", (sub["quiz_id"],)).fetchone()
+                max_grade = float(max_row[0]) if max_row and max_row[0] is not None else 10.0
+                scaled_grade = round((percentage / 100.0) * max_grade, 2)
+                db.execute(
+                    "UPDATE submissions SET grade=?,feedback=?,grading_status='graded' WHERE id=?",
+                    (scaled_grade, feedback, lms_submission_id),
+                )
+                db.execute(
+                    """INSERT INTO submission_grade_history
+                       (id,submission_id,grade,feedback,grader_id,source,created_at)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (instructor_lms._id(), lms_submission_id, scaled_grade, feedback, user["id"], "manual", instructor_lms._now()),
+                )
+
+    return updated
 
 
 @router.get("/{quiz_id}/attempts")
@@ -514,9 +828,15 @@ def delete_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Only instructors can delete quizzes")
     _load_full_quiz(video_id, quiz_id)
-    (_quiz_folder(video_id) / f"{quiz_id}.json").unlink()
-    for path, _ in _attempt_files(video_id, quiz_id):
+    path = _quiz_folder(video_id) / f"{quiz_id}.json"
+    if path.exists():
         path.unlink()
+    for att_path, _ in _attempt_files(video_id, quiz_id):
+        att_path.unlink()
+    try:
+        lecture_db.delete_ai_quiz_record(video_id, quiz_id)
+    except Exception:
+        pass
     return {"deleted": quiz_id}
 
 
@@ -528,5 +848,10 @@ def publish_quiz(quiz_id: str, video_id: str, publish: bool = True, role: str = 
     quiz = _load_full_quiz(video_id, quiz_id)
     quiz["published"] = bool(publish)
     path = _quiz_folder(video_id) / f"{quiz_id}.json"
-    path.write_text(json.dumps(quiz, ensure_ascii=False, indent=2), encoding="utf-8")
+    if path.parent.exists():
+        path.write_text(json.dumps(quiz, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        lecture_db.save_ai_quiz_record(video_id, quiz)
+    except Exception:
+        pass
     return {"quiz_id": quiz_id, "published": quiz["published"]}

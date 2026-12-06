@@ -9,6 +9,9 @@ let chaptersCache = { videoId: null, chapters: [] };
 let role = 'student';
 let currentUser = null;
 let lmsCourses = [];
+let videoCheckpoints = [];
+let triggeredCheckpoints = new Set();
+let currentSubmissionKey = null;
 
 function applyRole() {
     const isInstructor = role === 'instructor';
@@ -88,6 +91,41 @@ function postJson(url, body) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     });
+}
+
+function secondsToClock(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '';
+    const total = Math.max(0, Math.floor(Number(sec)));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function parseCheckpointInput(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    if (text.includes(':')) {
+        const parts = text.split(':').map(Number);
+        if (parts.some(Number.isNaN)) return null;
+        return parts.reduce((acc, p) => acc * 60 + p, 0);
+    }
+    const num = Number(text);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function newSubmissionKey() {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    return `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function refreshCheckpoints(videoId) {
+    videoCheckpoints = [];
+    if (!videoId) return;
+    try {
+        videoCheckpoints = await request(`${API}/checkpoints?video_id=${encodeURIComponent(videoId)}`);
+    } catch {
+        videoCheckpoints = [];
+    }
 }
 
 function clockToSeconds(clock) {
@@ -207,6 +245,7 @@ async function generateQuiz() {
 
 async function renderQuiz(quiz, videoId) {
     currentQuiz = { quiz, videoId };
+    currentSubmissionKey = newSubmissionKey();
     const container = $('quizContainer');
     container.replaceChildren();
     if (role === 'instructor') {
@@ -282,13 +321,32 @@ async function attemptsPanel(quiz, videoId) {
 function publishControl(quiz, videoId) {
     const published = quiz.published !== false;
     const box = el('div', { class: 'viz-box' });
-    box.append(el('div', { class: 'viz-muted', text: published
+    const cpText = quiz.checkpoint_seconds !== null && quiz.checkpoint_seconds !== undefined
+        ? ` · Checkpoint at ${secondsToClock(quiz.checkpoint_seconds)}`
+        : '';
+    box.append(el('div', { class: 'viz-muted', text: (published
         ? 'Published: students can see and solve this quiz.'
-        : 'Draft: only instructors can see this quiz.' }));
+        : 'Draft: only instructors can see this quiz.') + cpText }));
+
+    const cpRow = el('div', { class: 'viz-row' });
+    const cpInput = el('input', {
+        type: 'text',
+        placeholder: 'Checkpoint MM:SS (optional)',
+        value: secondsToClock(quiz.checkpoint_seconds),
+        style: 'width:175px;',
+    });
+    const useNowBtn = el('button', { class: 'btn btn-secondary', type: 'button', text: 'Use video time' });
+    useNowBtn.addEventListener('click', () => {
+        const player = $('videoPlayer');
+        if (player) cpInput.value = secondsToClock(player.currentTime || 0);
+    });
+    cpRow.append(cpInput, useNowBtn);
+    box.append(cpRow);
+
     const row = el('div', { class: 'viz-row' });
     const btn = el('button', { class: 'btn btn-secondary', type: 'button',
         text: published ? 'Unpublish (make draft)' : 'Publish to students' });
-    btn.addEventListener('click', () => togglePublish(quiz, !published));
+    btn.addEventListener('click', () => togglePublish(quiz, !published, parseCheckpointInput(cpInput.value)));
     row.append(btn);
     if (lmsCourses.length) {
         const courseSelect = el('select', {});
@@ -301,17 +359,21 @@ function publishControl(quiz, videoId) {
         lmsBtn.addEventListener('click', async () => {
             lmsBtn.disabled = true;
             try {
+                const cpSec = parseCheckpointInput(cpInput.value);
                 const res = await postJson(`${API}/${encodeURIComponent(quiz.quiz_id)}/publish-to-course`, {
                     video_id: videoId,
                     course_id: courseSelect.value,
                     publish_lms: true,
+                    checkpoint_seconds: cpSec,
                 });
                 quiz.published = true;
                 quiz.course_id = res.course_id;
                 quiz.lms_quiz_id = res.lms_quiz_id;
+                quiz.checkpoint_seconds = res.checkpoint_seconds;
                 setStatus('Quiz published to LMS course and Gradebook.');
                 renderQuiz(quiz, videoId);
                 refreshSaved();
+                refreshCheckpoints(videoId);
             } catch (err) {
                 setStatus(err.message, 'error');
             } finally {
@@ -324,16 +386,21 @@ function publishControl(quiz, videoId) {
     return box;
 }
 
-async function togglePublish(quiz, publish) {
+async function togglePublish(quiz, publish, checkpointSeconds = null) {
     if (!currentQuiz) return;
     const videoId = currentQuiz.videoId;
     try {
-        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/publish?video_id=${encodeURIComponent(videoId)}&publish=${publish}`;
+        const cpParam = checkpointSeconds !== null && checkpointSeconds !== undefined
+            ? `&checkpoint_seconds=${encodeURIComponent(checkpointSeconds)}`
+            : '';
+        const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/publish?video_id=${encodeURIComponent(videoId)}&publish=${publish}${cpParam}`;
         const data = await request(url, { method: 'POST' });
         quiz.published = data.published;
+        quiz.checkpoint_seconds = data.checkpoint_seconds;
         setStatus(data.published ? 'Published to students.' : 'Unpublished (draft).');
         renderQuiz(quiz, videoId);
         refreshSaved();
+        refreshCheckpoints(videoId);
     } catch (err) {
         setStatus(err.message, 'error');
     }
@@ -419,7 +486,7 @@ async function submitQuiz() {
     setStatus('Grading... short answers are checked by AI.');
     try {
         const url = `${API}/${encodeURIComponent(quiz.quiz_id)}/submit?video_id=${encodeURIComponent(videoId)}`;
-        const attempt = await postJson(url, { answers: collectAnswers(), student_name: studentName() });
+        const attempt = await postJson(url, { answers: collectAnswers(), student_name: studentName(), idempotency_key: currentSubmissionKey });
         await showResults(attempt);
         const grade = attempt.score.grade ? ` · Grade ${attempt.score.grade}` : '';
         setStatus(`Score: ${attempt.score.percentage}%${grade}`);
@@ -647,7 +714,35 @@ function init() {
         await syncAuthSession();
         refreshScopes();
         refreshSaved();
+        refreshCheckpoints(state.currentVideoId);
     });
+    let lastCheckedVideo = null;
+    const player = $('videoPlayer');
+    if (player) {
+        player.addEventListener('loadedmetadata', () => {
+            if (state.currentVideoId && state.currentVideoId !== lastCheckedVideo) {
+                lastCheckedVideo = state.currentVideoId;
+                triggeredCheckpoints.clear();
+                refreshCheckpoints(state.currentVideoId);
+            }
+        });
+        player.addEventListener('timeupdate', async () => {
+            if (!state.currentVideoId || !videoCheckpoints.length || player.paused) return;
+            const t = player.currentTime || 0;
+            for (const cp of videoCheckpoints) {
+                if (role === 'student' && cp.published === false) continue;
+                const key = `${state.currentVideoId}:${cp.quiz_id}`;
+                if (!triggeredCheckpoints.has(key) && t >= cp.checkpoint_seconds && t <= cp.checkpoint_seconds + 2.5) {
+                    triggeredCheckpoints.add(key);
+                    player.pause();
+                    document.querySelector('.tab-btn[data-tab="quiz"]')?.click();
+                    await loadSaved(cp.quiz_id);
+                    setStatus(`Checkpoint quiz at ${secondsToClock(cp.checkpoint_seconds)}`);
+                    break;
+                }
+            }
+        });
+    }
     const progressBtn = el('button', { class: 'btn btn-secondary', type: 'button', text: 'My progress' });
     progressBtn.addEventListener('click', showProgress);
     if (del) del.parentElement.insertBefore(progressBtn, del);

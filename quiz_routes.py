@@ -66,12 +66,14 @@ class GenerateRequest(BaseModel):
 class SubmitRequest(BaseModel):
     answers: dict[str, str]
     student_name: str = "Student"
+    idempotency_key: Optional[str] = None
 
 
 class PublishToCourseRequest(BaseModel):
     video_id: str
     course_id: str
     publish_lms: bool = True
+    checkpoint_seconds: Optional[float] = Field(default=None, ge=0.0, le=86400.0)
 
 
 class GradeAttemptRequest(BaseModel):
@@ -473,6 +475,7 @@ def list_quizzes(video_id: str, role: str = Depends(effective_role)):
             by_id[quiz["quiz_id"]] = {
                 "quiz_id": quiz["quiz_id"],
                 "published": published,
+                "checkpoint_seconds": quiz.get("checkpoint_seconds"),
                 "course_id": quiz.get("course_id"),
                 "lms_quiz_id": quiz.get("lms_quiz_id"),
                 "title": quiz["scope"]["title"],
@@ -488,6 +491,7 @@ def list_quizzes(video_id: str, role: str = Depends(effective_role)):
                 by_id[qid] = {
                     "quiz_id": qid,
                     "published": quiz.get("published", False),
+                    "checkpoint_seconds": quiz.get("checkpoint_seconds"),
                     "course_id": quiz.get("course_id"),
                     "lms_quiz_id": quiz.get("lms_quiz_id"),
                     "title": quiz["scope"]["title"],
@@ -533,6 +537,26 @@ def student_progress(video_id: str):
     return {"attempts": attempts, "count": len(attempts), "average": average, "change_since_first": change}
 
 
+@router.get("/checkpoints")
+def list_quiz_checkpoints(video_id: str, role: str = Depends(effective_role)):
+    """Published (or draft for instructors) quizzes that have an in-video checkpoint timestamp."""
+    _check_video_id(video_id)
+    items = list_quizzes(video_id=video_id, role=role)
+    cps = [
+        {
+            "quiz_id": item["quiz_id"],
+            "title": item["title"],
+            "checkpoint_seconds": float(item["checkpoint_seconds"]),
+            "course_id": item.get("course_id"),
+            "published": item.get("published", True),
+        }
+        for item in items
+        if item.get("checkpoint_seconds") is not None
+    ]
+    cps.sort(key=lambda c: c["checkpoint_seconds"])
+    return cps
+
+
 @router.get("/{quiz_id}")
 def get_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     """The quiz for a student to answer. Answers are not included."""
@@ -563,6 +587,8 @@ def publish_quiz_to_course(
     quiz["published"] = True
     quiz["course_id"] = body.course_id
     quiz["lms_quiz_id"] = lms_quiz_id
+    if body.checkpoint_seconds is not None:
+        quiz["checkpoint_seconds"] = round(float(body.checkpoint_seconds), 2)
     path = _quiz_folder(body.video_id) / f"{quiz_id}.json"
     if path.parent.exists():
         path.write_text(json.dumps(quiz, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -579,6 +605,7 @@ def publish_quiz_to_course(
         "video_id": body.video_id,
         "course_id": body.course_id,
         "lms_quiz_id": lms_quiz_id,
+        "checkpoint_seconds": quiz.get("checkpoint_seconds"),
         "published": True,
     }
 
@@ -595,6 +622,11 @@ def submit_quiz(
     quiz = _load_full_quiz(video_id, quiz_id)
     if role == "student" and not quiz.get("published", True):
         raise HTTPException(status_code=403, detail="This quiz is not published yet")
+    idem_key = (body.idempotency_key or request.headers.get("X-Idempotency-Key") or "").strip()[:120] or None
+    if idem_key:
+        for _, existing in _attempt_files(video_id, quiz_id):
+            if existing.get("idempotency_key") == idem_key:
+                return existing
     results = [_grade(q, body.answers.get(q["id"], "").strip()) for q in quiz["questions"]]
 
     graded = [r["score"] for r in results if r["score"] is not None]
@@ -620,6 +652,7 @@ def submit_quiz(
     attempt = {
         "attempt_id": str(uuid.uuid4()),
         "quiz_id": quiz_id,
+        "idempotency_key": idem_key,
         "student_name": name,
         "submitted_at": now,
         "score": {"percentage": percentage, "grade": grade, "graded": len(graded), "total": len(results)},
@@ -841,12 +874,23 @@ def delete_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)
 
 
 @router.post("/{quiz_id}/publish")
-def publish_quiz(quiz_id: str, video_id: str, publish: bool = True, role: str = Depends(effective_role)):
+def publish_quiz(
+    quiz_id: str,
+    video_id: str,
+    publish: bool = True,
+    checkpoint_seconds: Optional[float] = None,
+    role: str = Depends(effective_role),
+):
     """Make a quiz visible to students, or hide it again as a draft. Instructors only."""
     if role != "instructor":
         raise HTTPException(status_code=403, detail="Only instructors can publish quizzes")
     quiz = _load_full_quiz(video_id, quiz_id)
     quiz["published"] = bool(publish)
+    if checkpoint_seconds is not None:
+        if checkpoint_seconds < 0:
+            quiz.pop("checkpoint_seconds", None)
+        else:
+            quiz["checkpoint_seconds"] = round(float(checkpoint_seconds), 2)
     path = _quiz_folder(video_id) / f"{quiz_id}.json"
     if path.parent.exists():
         path.write_text(json.dumps(quiz, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -854,4 +898,4 @@ def publish_quiz(quiz_id: str, video_id: str, publish: bool = True, role: str = 
         lecture_db.save_ai_quiz_record(video_id, quiz)
     except Exception:
         pass
-    return {"quiz_id": quiz_id, "published": quiz["published"]}
+    return {"quiz_id": quiz_id, "published": quiz["published"], "checkpoint_seconds": quiz.get("checkpoint_seconds")}

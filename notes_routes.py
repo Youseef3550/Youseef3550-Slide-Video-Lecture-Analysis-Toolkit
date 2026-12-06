@@ -1,10 +1,4 @@
-"""Notes and summary API.
-
-Add these two lines to main.py, after the quiz router lines:
-
-    from notes_routes import router as notes_router
-    app.include_router(notes_router)
-"""
+"""Notes and summary API (backed by SQLite lecture_notes + JSON fallback)."""
 
 import json
 import re
@@ -14,6 +8,8 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from database import session_scope
+from lms_models import LectureNote
 from processors.quiz_generator import call_gemini
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,14 +32,54 @@ def _notes_path(video_id):
     return BASE_DIR / "static" / "notes" / f"{video_id}.json"
 
 
+def _ensure_table():
+    with session_scope() as session:
+        LectureNote.__table__.create(session.get_bind(), checkfirst=True)
+
+
 def _read(video_id):
+    _ensure_table()
+    with session_scope() as session:
+        row = session.get(LectureNote, video_id)
+        if row is not None:
+            return {
+                "notes": row.notes,
+                "summary": row.summary,
+                "updated_at": row.updated_at,
+                "summary_updated_at": row.summary_updated_at,
+            }
+
     path = _notes_path(video_id)
     if not path.exists():
         return {"notes": "", "summary": "", "updated_at": None, "summary_updated_at": None}
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    _save_db(video_id, data)
+    return data
+
+
+def _save_db(video_id, data):
+    _ensure_table()
+    with session_scope() as session:
+        row = session.get(LectureNote, video_id)
+        if row is None:
+            session.add(
+                LectureNote(
+                    video_id=video_id,
+                    notes=str(data.get("notes") or ""),
+                    summary=str(data.get("summary") or ""),
+                    updated_at=data.get("updated_at"),
+                    summary_updated_at=data.get("summary_updated_at"),
+                )
+            )
+        else:
+            row.notes = str(data.get("notes") or "")
+            row.summary = str(data.get("summary") or "")
+            row.updated_at = data.get("updated_at")
+            row.summary_updated_at = data.get("summary_updated_at")
 
 
 def _write(video_id, data):
+    _save_db(video_id, data)
     path = _notes_path(video_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

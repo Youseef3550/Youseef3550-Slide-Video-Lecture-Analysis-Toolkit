@@ -20,6 +20,7 @@ from lms_models import (
     AiQuizAttempt,
     BatchUploadItem,
     BatchUploadJob,
+    LectureNote,
     LectureOutline,
     LectureSummary,
     LectureTranscript,
@@ -512,7 +513,7 @@ def backfill_from_disk(
     ensure_tables(db_path)
     root = Path(base_dir) if base_dir else project_paths.BASE_DIR
     static_dir = root / "static"
-    counts = {"videos": 0, "transcripts": 0, "outlines": 0, "summaries": 0, "quizzes": 0, "attempts": 0}
+    counts = {"videos": 0, "transcripts": 0, "outlines": 0, "summaries": 0, "notes": 0, "quizzes": 0, "attempts": 0}
 
     metadata_file = static_dir / "videos" / "metadata.json"
     if metadata_file.is_file():
@@ -592,6 +593,33 @@ def backfill_from_disk(
                     except (OSError, ValueError):
                         pass
 
+    notes_dir = static_dir / "notes"
+    if notes_dir.is_dir():
+        for path in notes_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    with session_scope(db_path) as session:
+                        row = session.get(LectureNote, path.stem)
+                        if row is None:
+                            session.add(
+                                LectureNote(
+                                    video_id=path.stem,
+                                    notes=str(data.get("notes") or ""),
+                                    summary=str(data.get("summary") or ""),
+                                    updated_at=data.get("updated_at"),
+                                    summary_updated_at=data.get("summary_updated_at"),
+                                )
+                            )
+                        else:
+                            row.notes = str(data.get("notes") or "")
+                            row.summary = str(data.get("summary") or "")
+                            row.updated_at = data.get("updated_at")
+                            row.summary_updated_at = data.get("summary_updated_at")
+                    counts["notes"] += 1
+            except (OSError, ValueError):
+                pass
+
     quizzes_dir = static_dir / "quizzes"
     if quizzes_dir.is_dir():
         for vid_dir in quizzes_dir.iterdir():
@@ -628,6 +656,7 @@ def db_overview(db_path: Path | str | None = None) -> dict[str, int]:
             "transcripts": session.scalar(select(func.count()).select_from(LectureTranscript)) or 0,
             "outlines": session.scalar(select(func.count()).select_from(LectureOutline)) or 0,
             "summaries": session.scalar(select(func.count()).select_from(LectureSummary)) or 0,
+            "notes": session.scalar(select(func.count()).select_from(LectureNote)) or 0,
             "ai_quizzes": session.scalar(select(func.count()).select_from(AiQuiz)) or 0,
             "ai_quiz_attempts": session.scalar(select(func.count()).select_from(AiQuizAttempt)) or 0,
             "batch_jobs": session.scalar(select(func.count()).select_from(BatchUploadJob)) or 0,

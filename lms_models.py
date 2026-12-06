@@ -221,3 +221,13 @@ class BatchUploadItem(Base):
     error_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(String, nullable=False)
     updated_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class LectureNote(Base):
+    __tablename__ = "lecture_notes"
+
+    video_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    summary_updated_at: Mapped[str | None] = mapped_column(String, nullable=True)

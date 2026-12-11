@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -13,7 +14,9 @@ from typing import Optional
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import Response
+import tempfile
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
@@ -430,7 +433,7 @@ def _load_review_questions(video_id: str, limit: int = 10) -> list[dict]:
 
 
 @router.get("/api/study-pack/{video_id}/pdf")
-def export_study_pack_pdf(video_id: str, request: Request):
+def export_study_pack_pdf(video_id: str, request: Request, format: str = "pdf"):
     _check_video_id(video_id)
     owner_id = _owner_id(request)
 
@@ -611,9 +614,31 @@ def export_study_pack_pdf(video_id: str, request: Request):
 
     doc.build(story)
     pdf_bytes = buffer.getvalue()
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+        raise HTTPException(status_code=500, detail="Generated PDF was empty.")
     safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", video_id)
-    return Response(
-        content=pdf_bytes,
+    if format == "base64":
+        return {
+            "filename": f"StudyPack_{safe_name}.pdf",
+            "content_type": "application/pdf",
+            "data_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+        }
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    try:
+        tmp.write(pdf_bytes)
+        tmp.flush()
+    finally:
+        tmp.close()
+
+    def _cleanup(path: str) -> None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    return FileResponse(
+        tmp.name,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="StudyPack_{safe_name}.pdf"'},
+        filename=f"StudyPack_{safe_name}.pdf",
+        background=BackgroundTask(_cleanup, tmp.name),
     )

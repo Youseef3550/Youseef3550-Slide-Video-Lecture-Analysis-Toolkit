@@ -307,16 +307,21 @@ export async function downloadStudyPackPdf() {
     }
     setStatus('Building Study Pack PDF...');
     try {
-        const res = await fetch(`/api/study-pack/${encodeURIComponent(videoId)}/pdf`);
-        if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err.detail || `Export failed (${res.status})`);
+        const data = await request(`/api/study-pack/${encodeURIComponent(videoId)}/pdf?format=base64`);
+        const b64 = data.data_base64 || '';
+        if (!b64) {
+            throw new Error('Generated PDF was empty.');
         }
-        const blob = await res.blob();
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `StudyPack_${videoId}.pdf`;
+        a.download = data.filename || `StudyPack_${videoId}.pdf`;
         document.body.append(a);
         a.click();
         a.remove();

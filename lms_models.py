@@ -233,3 +233,20 @@ class LectureNote(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     updated_at: Mapped[str | None] = mapped_column(String, nullable=True)
     summary_updated_at: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class LectureFlashcard(Base):
+    __tablename__ = "lecture_flashcards"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    video_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False, default="anonymous", index=True)
+    chapter_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chapter_title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    front: Mapped[str] = mapped_column(Text, nullable=False)
+    back: Mapped[str] = mapped_column(Text, nullable=False)
+    source_timestamp: Mapped[str] = mapped_column(String(16), nullable=False, default="00:00")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="new")
+    review_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[str] = mapped_column(String, nullable=False)
+    updated_at: Mapped[str] = mapped_column(String, nullable=False)

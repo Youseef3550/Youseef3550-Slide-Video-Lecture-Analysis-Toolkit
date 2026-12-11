@@ -483,6 +483,9 @@
                     <button class="tab-btn" data-tab="notes">
                         <i class="fas fa-sticky-note"></i> Notes
                     </button>
+                    <button class="tab-btn" data-tab="flashcards">
+                        <i class="fas fa-layer-group"></i> Flashcards
+                    </button>
 
                     <button class="pane-minimize" type="button" data-pane="panel" title="Minimize the side panel" aria-label="Minimize the side panel"><i class="fas fa-window-minimize"></i></button>
                 </div>
@@ -760,12 +763,30 @@
                         <div class="controls-bar notes-controls">
                             <button id="saveNotesBtn" class="btn btn-accent" type="button">Save notes</button>
                             <button id="makeSummaryBtn" class="btn btn-accent" type="button">Make summary</button>
+                            <button id="exportStudyPackFromNotesBtn" class="btn btn-secondary" type="button"><i class="fas fa-file-pdf"></i> Export Study Pack PDF</button>
                             <span id="notesStatus" class="notes-status"></span>
                         </div>
                         <div class="tab-body">
                             <textarea id="notesText" rows="8" placeholder="Write your notes for this lecture..."></textarea>
                             <h3>Summary</h3>
                             <div id="notesSummary"></div>
+                        </div>
+                    </div>
+
+                    <div class="tab-pane" id="flashcards-tab">
+                        <div class="controls-bar quiz-controls">
+                            <select id="flashcardSource">
+                                <option value="weak_chapters">Weak chapters from latest quiz</option>
+                                <option value="full">Full lecture</option>
+                            </select>
+                            <input id="flashcardCount" type="number" min="2" max="20" value="8" style="width: 70px;" title="Number of flashcards">
+                            <button id="generateFlashcardsBtn" class="btn btn-accent" type="button">Generate flashcards</button>
+                            <button id="exportStudyPackBtn" class="btn btn-primary" type="button"><i class="fas fa-file-pdf"></i> Export Study Pack PDF</button>
+                            <button id="clearFlashcardsBtn" class="btn btn-secondary" type="button" disabled>Clear deck</button>
+                            <span id="flashcardsStatus" class="quiz-status"></span>
+                        </div>
+                        <div class="tab-body" id="flashcardsContainer">
+                            <p class="viz-muted">Open a video, then generate flashcards from your weak quiz chapters or any chapter.</p>
                         </div>
                     </div>
 
@@ -1336,6 +1357,7 @@
     <script type="module" src="/static/js/index.js?v=slide-downloads-20261007"></script>
     <script type="module" src="/static/js/quiz.js?v=quiz-1"></script>
     <script type="module" src="/static/js/notes.js?v=notes-1"></script>
+    <script type="module" src="/static/js/study_features.js?v=study-1"></script>
     <script>
     document.getElementById('videoPlayer').addEventListener('click', function() {
         if (this.paused) {

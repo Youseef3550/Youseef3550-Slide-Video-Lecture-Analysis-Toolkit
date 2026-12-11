@@ -557,6 +557,144 @@ def list_quiz_checkpoints(video_id: str, role: str = Depends(effective_role)):
     return cps
 
 
+
+@router.get("/analytics")
+def instructor_quiz_analytics(video_id: str, role: str = Depends(effective_role)):
+    """Aggregate ai_quiz_attempts with chapters to highlight hardest chapters and questions."""
+    if role != "instructor":
+        raise HTTPException(status_code=403, detail="Only instructors can view quiz analytics")
+    _check_video_id(video_id)
+    chapters = _load_chapters(video_id)
+
+    quizzes_by_id: dict[str, dict] = {}
+    folder = _quiz_folder(video_id)
+    if folder.exists():
+        for path in folder.glob("*.json"):
+            try:
+                qdata = json.loads(path.read_text(encoding="utf-8"))
+                quizzes_by_id[qdata["quiz_id"]] = qdata
+            except Exception:
+                continue
+    try:
+        for qdata in lecture_db.list_ai_quiz_records(video_id, include_unpublished=True):
+            quizzes_by_id.setdefault(qdata["quiz_id"], qdata)
+    except Exception:
+        pass
+
+    attempts_by_id: dict[str, dict] = {}
+    attempts_dir = folder / "attempts"
+    if attempts_dir.exists():
+        for path in attempts_dir.glob("*.json"):
+            try:
+                adata = json.loads(path.read_text(encoding="utf-8"))
+                attempts_by_id[adata["attempt_id"]] = adata
+            except Exception:
+                continue
+    try:
+        for adata in lecture_db.list_ai_quiz_attempt_records(video_id):
+            attempts_by_id.setdefault(adata["attempt_id"], adata)
+    except Exception:
+        pass
+
+    attempts = list(attempts_by_id.values())
+    if not attempts:
+        return {
+            "overall": {"total_quizzes": len(quizzes_by_id), "total_attempts": 0, "average_percentage": None, "unique_students": 0},
+            "chapters": [],
+            "hardest_questions": [],
+            "quizzes": [],
+        }
+
+    percentages = [float((a.get("score") or {}).get("percentage") or 0.0) for a in attempts]
+    students = {str(a.get("student_name") or "Student").strip().lower() for a in attempts}
+
+    chapter_buckets: dict[int, list[float]] = {}
+    question_buckets: dict[tuple[str, str], dict] = {}
+    quiz_buckets: dict[str, list[float]] = {}
+
+    for att in attempts:
+        qid_quiz = str(att.get("quiz_id") or "")
+        pct = float((att.get("score") or {}).get("percentage") or 0.0)
+        quiz_buckets.setdefault(qid_quiz, []).append(pct)
+        quiz_obj = quizzes_by_id.get(qid_quiz) or {}
+        q_lookup = {q.get("id"): q for q in (quiz_obj.get("questions") or [])}
+
+        for r in att.get("results") or []:
+            score = r.get("score")
+            if score is None:
+                continue
+            score = float(score)
+            ts = ((r.get("source") or {}).get("timestamp") or "00:00")
+            ch_idx = _chapter_for(parse_timestamp(ts), chapters) if chapters else None
+            if ch_idx is not None:
+                chapter_buckets.setdefault(ch_idx, []).append(score)
+
+            ques_id = str(r.get("question_id") or "")
+            q_meta = q_lookup.get(ques_id) or {}
+            key = (qid_quiz, ques_id)
+            bucket = question_buckets.setdefault(
+                key,
+                {
+                    "question_id": ques_id,
+                    "quiz_id": qid_quiz,
+                    "quiz_title": (quiz_obj.get("scope") or {}).get("title") or "Quiz",
+                    "question": q_meta.get("question") or f"Question {ques_id}",
+                    "timestamp": ts,
+                    "chapter_title": chapters[ch_idx]["title"] if ch_idx is not None and ch_idx < len(chapters) else "",
+                    "scores": [],
+                    "wrong_count": 0,
+                },
+            )
+            bucket["scores"].append(score)
+            if r.get("is_correct") is False or score < PASS_THRESHOLD:
+                bucket["wrong_count"] += 1
+
+    chapter_stats = []
+    for idx, scores in chapter_buckets.items():
+        avg = round(100.0 * sum(scores) / len(scores), 1)
+        label = "Hard" if avg < 60 else ("Moderate" if avg < 80 else "Strong")
+        chapter_stats.append({
+            "chapter_index": idx,
+            "title": chapters[idx]["title"],
+            "timestamp": chapters[idx]["timestamp"],
+            "question_results_count": len(scores),
+            "average_score": avg,
+            "difficulty_label": label,
+        })
+    chapter_stats.sort(key=lambda item: (item["average_score"], -item["question_results_count"]))
+
+    hardest_questions = []
+    for item in question_buckets.values():
+        scores = item.pop("scores")
+        item["attempts"] = len(scores)
+        item["average_score"] = round(100.0 * sum(scores) / len(scores), 1)
+        hardest_questions.append(item)
+    hardest_questions.sort(key=lambda item: (item["average_score"], -item["wrong_count"]))
+
+    quiz_stats = []
+    for qid_quiz, pcts in quiz_buckets.items():
+        qobj = quizzes_by_id.get(qid_quiz) or {}
+        quiz_stats.append({
+            "quiz_id": qid_quiz,
+            "title": (qobj.get("scope") or {}).get("title") or "Quiz",
+            "attempts": len(pcts),
+            "average_percentage": round(sum(pcts) / len(pcts), 1),
+        })
+    quiz_stats.sort(key=lambda item: item["average_percentage"])
+
+    return {
+        "overall": {
+            "total_quizzes": len(quizzes_by_id),
+            "total_attempts": len(attempts),
+            "average_percentage": round(sum(percentages) / len(percentages), 1),
+            "unique_students": len(students),
+        },
+        "chapters": chapter_stats,
+        "hardest_questions": hardest_questions[:8],
+        "quizzes": quiz_stats,
+    }
+
+
 @router.get("/{quiz_id}")
 def get_quiz(quiz_id: str, video_id: str, role: str = Depends(effective_role)):
     """The quiz for a student to answer. Answers are not included."""

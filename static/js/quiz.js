@@ -24,6 +24,8 @@ function applyRole() {
     }
     const nameInput = $('studentName');
     if (nameInput) nameInput.style.display = isInstructor ? 'none' : '';
+    const analyticsBtn = $('quizAnalyticsBtn');
+    if (analyticsBtn) analyticsBtn.style.display = isInstructor ? '' : 'none';
 }
 
 async function syncAuthSession() {
@@ -36,7 +38,10 @@ async function syncAuthSession() {
         if (role === 'instructor') {
             try {
                 const coursesRes = await fetch('/api/lms/courses');
-                if (coursesRes.ok) lmsCourses = await coursesRes.json();
+                if (coursesRes.ok) {
+                    const coursesData = await coursesRes.json();
+                    lmsCourses = Array.isArray(coursesData) ? coursesData : (coursesData.courses || []);
+                }
             } catch {
                 lmsCourses = [];
             }
@@ -723,6 +728,8 @@ function init() {
             if (state.currentVideoId && state.currentVideoId !== lastCheckedVideo) {
                 lastCheckedVideo = state.currentVideoId;
                 triggeredCheckpoints.clear();
+                refreshScopes();
+                refreshSaved();
                 refreshCheckpoints(state.currentVideoId);
             }
         });
@@ -743,9 +750,66 @@ function init() {
             }
         });
     }
+
+async function showInstructorAnalytics() {
+    const videoId = state.currentVideoId;
+    if (!videoId) {
+        setStatus('Open a video first.', 'error');
+        return;
+    }
+    let panel = $('quizAnalyticsPanel');
+    if (!panel) {
+        panel = el('div', { id: 'quizAnalyticsPanel', class: 'viz-box' });
+        $('quizContainer').before(panel);
+    }
+    panel.replaceChildren(el('strong', { text: 'Instructor Chapter Difficulty Analytics' }), el('div', { class: 'viz-muted', text: 'Loading analytics...' }));
+    try {
+        const data = await request(`${API}/analytics?video_id=${encodeURIComponent(videoId)}`);
+        panel.replaceChildren(el('strong', { text: 'Instructor Chapter Difficulty Analytics' }));
+        const ov = data.overall || {};
+        if (!ov.total_attempts) {
+            panel.append(el('div', { class: 'viz-muted', text: 'No student quiz attempts recorded for this lecture yet.' }));
+            return;
+        }
+        panel.append(el('div', {
+            class: 'viz-muted',
+            text: `Attempts: ${ov.total_attempts} · Students: ${ov.unique_students} · Average score: ${ov.average_percentage}%`,
+        }));
+
+        if ((data.chapters || []).length) {
+            panel.append(el('div', { style: 'margin-top:8px;font-weight:600;', text: 'Hardest Chapters (lowest average first)' }));
+            data.chapters.forEach((ch) => {
+                const color = ch.average_score >= 70 ? 'viz-bar-green' : (ch.average_score >= 60 ? 'viz-bar-yellow' : 'viz-bar-red');
+                const row = barRow(`${ch.title} (${ch.timestamp})`, ch.average_score / 100, `${ch.average_score}%`, color);
+                row.style.cursor = 'pointer';
+                row.title = `${ch.difficulty_label} · ${ch.question_results_count} answers · Click to watch`;
+                row.addEventListener('click', () => seekTo(ch.timestamp));
+                panel.append(row);
+            });
+        }
+
+        if ((data.hardest_questions || []).length) {
+            panel.append(el('div', { style: 'margin-top:10px;font-weight:600;', text: 'Most Missed Questions' }));
+            data.hardest_questions.slice(0, 5).forEach((hq) => {
+                const jump = el('button', { class: 'quiz-source', type: 'button', text: `Watch ${hq.timestamp}` });
+                jump.addEventListener('click', () => seekTo(hq.timestamp));
+                panel.append(el('div', { class: 'viz-muted' }, [
+                    el('span', { text: `${hq.average_score}% avg (${hq.wrong_count} missed) — ${hq.question} ` }),
+                    jump,
+                ]));
+            });
+        }
+    } catch (err) {
+        panel.replaceChildren(el('strong', { text: 'Instructor Chapter Difficulty Analytics' }), el('div', { class: 'quiz-status error', text: err.message }));
+    }
+}
+
     const progressBtn = el('button', { class: 'btn btn-secondary', type: 'button', text: 'My progress' });
     progressBtn.addEventListener('click', showProgress);
     if (del) del.parentElement.insertBefore(progressBtn, del);
+    const analyticsBtn = el('button', { id: 'quizAnalyticsBtn', class: 'btn btn-secondary', type: 'button', text: 'Analytics', style: role === 'instructor' ? '' : 'display:none;' });
+    analyticsBtn.addEventListener('click', showInstructorAnalytics);
+    if (del) del.parentElement.insertBefore(analyticsBtn, del);
     syncAuthSession();
 }
 

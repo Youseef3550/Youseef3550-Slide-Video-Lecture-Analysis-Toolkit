@@ -98,6 +98,8 @@ from quiz_routes import router as quiz_router
 app.include_router(quiz_router)
 from notes_routes import router as notes_router
 app.include_router(notes_router)
+from study_features_routes import router as study_features_router
+app.include_router(study_features_router)
 app.include_router(content_edits_router)
 app.include_router(chapter_projects_router)
 app.include_router(library.router)
